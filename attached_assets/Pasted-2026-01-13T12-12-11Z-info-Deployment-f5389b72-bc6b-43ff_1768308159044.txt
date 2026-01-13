@@ -1,0 +1,65 @@
+2026-01-13T12:12:11Z info: Deployment: f5389b72-bc6b-43ff-8385-1159156fd99f
+2026-01-13T12:12:11Z info: Running Security Scan
+2026-01-13T12:12:11Z info: Security Scan Complete
+2026-01-13T12:12:11Z info: Connecting to builder
+2026-01-13T12:12:12Z info: Builder connected
+2026-01-13T12:12:12Z info: Installing packages
+2026-01-13T12:12:12Z info: Starting Build
+
+> rest-express@1.0.0 build
+> tsx script/build.ts
+
+
+building client...
+
+vite v7.3.0 building client environment for production...
+
+transforming...
+
+
+A PostCSS plugin did not pass the `from` option to `postcss.parse`. This may cause imported assets to be incorrectly transformed. If you've recently added a PostCSS plugin that raised this warning, please contact the package author to fix the issue.
+
+✓ 1717 modules transformed.
+
+rendering chunks...
+
+computing gzip size...
+
+../dist/public/index.html                   2.26 kB │ gzip:   0.90 kB
+
+building server...
+
+
+  dist/index.cjs  918.1kb
+
+⚡ Done in 252ms
+
+npm notice
+npm notice New major version of npm available! 10.8.2 -> 11.7.0
+npm notice Changelog: https://github.com/npm/cli/releases/tag/v11.7.0
+npm notice To update run: npm install -g npm@11.7.0
+npm notice
+
+2026-01-13T12:12:22Z info: Pushing pid1 binary layer...
+2026-01-13T12:12:23Z info: Created pid1 binary layer
+2026-01-13T12:12:26Z info: Pushing Repl layer...
+2026-01-13T12:12:26Z info: Pushing hosting layer...
+2026-01-13T12:12:26Z info: Retrieved cached nix layer
+2026-01-13T12:12:26Z info: Created hosting layer
+2026-01-13T12:12:43Z info: Created Repl layer
+2026-01-13T12:12:45Z info: Pushed image manifest
+2026-01-13T12:12:46Z info: Pushed soci index manifest
+2026-01-13T12:12:50Z info: Creating Autoscale service
+metasidecar: loaded enterprise status from environment is_enterprise=false
+starting up user application
+/home/runner/workspace/dist/index.cjs:65
+command finished with error [node ./dist/index.cjs]: exit status 1
+command finished with error [node ./dist/index.cjs]: exit status 1
+/home/runner/workspace/dist/index.cjs:65
+command finished with error [node ./dist/index.cjs]: exit status 1
+/home/runner/workspace/dist/index.cjs:65
+command finished with error [node ./dist/index.cjs]: exit status 1
+/home/runner/workspace/dist/index.cjs:65
+command finished with error [node ./dist/index.cjs]: exit status 1
+crash loop detected
+2026-01-13T12:14:03Z error: The deployment is crash looping. This can happen if the run command fails or exits immediately after starting. Check the logs for more information.

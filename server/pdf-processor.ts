@@ -4,12 +4,43 @@ import { promisify } from "util";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
-import pLimit from "p-limit";
 
 const execAsync = promisify(exec);
 
-// Concurrency limit for parallel Gemini API calls
-const geminiLimit = pLimit(3);
+// Simple concurrency limiter (replaces p-limit for better bundling compatibility)
+function createLimiter(concurrency: number) {
+  let active = 0;
+  const queue: (() => void)[] = [];
+
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    return new Promise((resolve, reject) => {
+      const run = async () => {
+        active++;
+        try {
+          const result = await fn();
+          resolve(result);
+        } catch (error) {
+          reject(error);
+        } finally {
+          active--;
+          if (queue.length > 0) {
+            const next = queue.shift();
+            next?.();
+          }
+        }
+      };
+
+      if (active < concurrency) {
+        run();
+      } else {
+        queue.push(run);
+      }
+    });
+  };
+}
+
+// Concurrency limit for parallel Gemini API calls (3 concurrent)
+const geminiLimit = createLimiter(3);
 
 // Initialize Gemini AI client using Replit AI Integrations
 const ai = new GoogleGenAI({
