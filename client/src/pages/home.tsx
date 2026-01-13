@@ -22,7 +22,7 @@ import type { ExtractionResult, ProcessingProgress } from "@shared/schema";
 export default function Home() {
   const { toast } = useToast();
   const [file, setFile] = useState<File | null>(null);
-  const [fields, setFields] = useState("num_client, code_avantage, nom_client, address, date, email, order_number, products[{name, qty, price}], total_price, payment_method, shipping_address, page, types(cheques ou bons de commande)");
+  const [fields, setFields] = useState("num_client, code_avantage, nom_client, address, date, email, order_number, products, total_price, payment_method, shipping_address, page, type, bank_name, bank_services, branch_name, branch_code, branch_phone, account_number, beneficiary_name, beneficiary_address, check_number, amount, company_name, company_address, valid_until, date_anniversaire, portable, contact_phone, contact_hours, suivi_commande_phone, website, montant_articles, frais_envoi, service_rapide_option, return_policy, gift_offer");
   const [maxPages, setMaxPages] = useState<string>("20");
   const [result, setResult] = useState<ExtractionResult | null>(null);
   const [progress, setProgress] = useState<ProcessingProgress | null>(null);
