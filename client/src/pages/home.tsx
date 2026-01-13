@@ -2,6 +2,14 @@ import { useState, useCallback } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { UploadZone } from "@/components/upload-zone";
 import { SchemaInput } from "@/components/schema-input";
 import { ProgressIndicator } from "@/components/progress-indicator";
@@ -15,6 +23,7 @@ export default function Home() {
   const { toast } = useToast();
   const [file, setFile] = useState<File | null>(null);
   const [fields, setFields] = useState("");
+  const [maxPages, setMaxPages] = useState<string>("20");
   const [result, setResult] = useState<ExtractionResult | null>(null);
   const [progress, setProgress] = useState<ProcessingProgress | null>(null);
 
@@ -22,13 +31,16 @@ export default function Home() {
     mutationFn: async ({
       file,
       fields,
+      maxPages,
     }: {
       file: File;
       fields: string;
+      maxPages: string;
     }): Promise<ExtractionResult> => {
       const formData = new FormData();
       formData.append("pdf", file);
       formData.append("fields", fields);
+      formData.append("maxPages", maxPages === "all" ? "0" : maxPages);
 
       setProgress({
         currentPage: 0,
@@ -155,8 +167,8 @@ export default function Home() {
     }
 
     setResult(null);
-    extractMutation.mutate({ file, fields });
-  }, [file, fields, extractMutation, toast]);
+    extractMutation.mutate({ file, fields, maxPages });
+  }, [file, fields, maxPages, extractMutation, toast]);
 
   const isProcessing = extractMutation.isPending;
   const canProcess = file && fields.trim() && !isProcessing;
@@ -227,7 +239,34 @@ export default function Home() {
                 disabled={isProcessing}
               />
 
-              <Button
+              <div className="flex flex-wrap items-end gap-4">
+                <div className="space-y-2">
+                  <Label htmlFor="maxPages" className="text-sm font-medium">
+                    Pages to process
+                  </Label>
+                  <Select
+                    value={maxPages}
+                    onValueChange={setMaxPages}
+                    disabled={isProcessing}
+                  >
+                    <SelectTrigger
+                      id="maxPages"
+                      className="w-[180px]"
+                      data-testid="select-max-pages"
+                    >
+                      <SelectValue placeholder="Select pages" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="5">First 5 pages</SelectItem>
+                      <SelectItem value="10">First 10 pages</SelectItem>
+                      <SelectItem value="20">First 20 pages</SelectItem>
+                      <SelectItem value="50">First 50 pages</SelectItem>
+                      <SelectItem value="all">All pages</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <Button
                 size="lg"
                 className="w-full sm:w-auto px-12"
                 onClick={handleProcess}
@@ -246,6 +285,7 @@ export default function Home() {
                   </>
                 )}
               </Button>
+              </div>
             </CardContent>
           </Card>
 

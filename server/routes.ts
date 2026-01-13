@@ -31,6 +31,7 @@ export async function registerRoutes(
   app.post("/api/extract", upload.single("pdf"), async (req, res) => {
     const file = req.file;
     const fields = req.body.fields;
+    const maxPagesParam = req.body.maxPages;
 
     if (!file) {
       return res.status(400).json({ error: "No PDF file uploaded" });
@@ -42,6 +43,9 @@ export async function registerRoutes(
       return res.status(400).json({ error: "Please specify fields to extract" });
     }
 
+    // Parse maxPages (default to 20 for large PDFs to avoid timeout)
+    const maxPages = maxPagesParam ? parseInt(maxPagesParam, 10) : 20;
+
     // Set up SSE
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache");
@@ -52,8 +56,10 @@ export async function registerRoutes(
     };
 
     try {
+      console.log(`Starting PDF extraction: ${file.originalname}, fields: ${fields}, maxPages: ${maxPages}`);
+      
       // Process the PDF
-      const pages = await processPdf(file.path, fields.trim(), sendProgress);
+      const pages = await processPdf(file.path, fields.trim(), sendProgress, maxPages);
 
       // Build the result
       const result: ExtractionResult = {

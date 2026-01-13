@@ -32,17 +32,33 @@ export interface ProgressCallback {
 }
 
 /**
+ * Get total pages in PDF
+ */
+async function getPdfPageCount(pdfPath: string): Promise<number> {
+  try {
+    const { stdout } = await execAsync(`pdfinfo "${pdfPath}" | grep Pages | awk '{print $2}'`);
+    return parseInt(stdout.trim()) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
  * Convert PDF to images using pdftoppm (poppler)
  */
-async function convertPdfToImages(pdfPath: string): Promise<string[]> {
+async function convertPdfToImages(pdfPath: string, maxPages?: number): Promise<string[]> {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pdf-images-"));
   const outputPrefix = path.join(tempDir, "page");
 
   try {
-    // Use pdftoppm to convert PDF to PNG images at 200 DPI for good quality
-    await execAsync(
-      `pdftoppm -png -r 200 "${pdfPath}" "${outputPrefix}"`
-    );
+    // Build command with optional page limit
+    let cmd = `pdftoppm -png -r 150 "${pdfPath}" "${outputPrefix}"`;
+    if (maxPages && maxPages > 0) {
+      cmd = `pdftoppm -png -r 150 -l ${maxPages} "${pdfPath}" "${outputPrefix}"`;
+    }
+    
+    console.log(`Converting PDF to images: ${cmd}`);
+    await execAsync(cmd, { maxBuffer: 50 * 1024 * 1024 });
 
     // Get all generated image files
     const files = fs.readdirSync(tempDir);
@@ -56,8 +72,10 @@ async function convertPdfToImages(pdfPath: string): Promise<string[]> {
       })
       .map((f) => path.join(tempDir, f));
 
+    console.log(`Converted ${imageFiles.length} pages to images`);
     return imageFiles;
   } catch (error) {
+    console.error("PDF conversion error:", error);
     // Clean up temp directory on error
     fs.rmSync(tempDir, { recursive: true, force: true });
     throw error;
@@ -152,21 +170,28 @@ Now analyze the document image and extract the requested fields.`;
 export async function processPdf(
   pdfPath: string,
   requestedFields: string,
-  onProgress?: ProgressCallback
+  onProgress?: ProgressCallback,
+  maxPages?: number
 ): Promise<PageExtractionResult[]> {
   let imageFiles: string[] = [];
   let tempDir = "";
 
   try {
+    // Get total page count first
+    const totalPdfPages = await getPdfPageCount(pdfPath);
+    const pagesToProcess = maxPages && maxPages > 0 ? Math.min(maxPages, totalPdfPages) : totalPdfPages;
+    
+    console.log(`PDF has ${totalPdfPages} pages, will process ${pagesToProcess} pages`);
+
     // Step 1: Convert PDF to images
     onProgress?.({
       currentPage: 0,
-      totalPages: 0,
+      totalPages: pagesToProcess,
       status: "converting",
-      message: "Converting PDF pages to images...",
+      message: `Converting ${pagesToProcess} of ${totalPdfPages} pages to images...`,
     });
 
-    imageFiles = await convertPdfToImages(pdfPath);
+    imageFiles = await convertPdfToImages(pdfPath, maxPages);
     tempDir = path.dirname(imageFiles[0] || "");
     const totalPages = imageFiles.length;
 
