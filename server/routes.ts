@@ -61,12 +61,39 @@ export async function registerRoutes(
       // Process the PDF
       const pages = await processPdf(file.path, fields.trim(), sendProgress, maxPages);
 
-      // Build the result
+      // Build the result - parse fields intelligently to handle nested definitions
+      const parseFields = (str: string): string[] => {
+        const result: string[] = [];
+        let current = "";
+        let bracketDepth = 0;
+        
+        for (const char of str) {
+          if (char === "[" || char === "{") {
+            bracketDepth++;
+            current += char;
+          } else if (char === "]" || char === "}") {
+            bracketDepth--;
+            current += char;
+          } else if (char === "," && bracketDepth === 0) {
+            if (current.trim()) {
+              result.push(current.trim());
+            }
+            current = "";
+          } else {
+            current += char;
+          }
+        }
+        if (current.trim()) {
+          result.push(current.trim());
+        }
+        return result;
+      };
+
       const result: ExtractionResult = {
         filename: file.originalname,
         totalPages: pages.length,
         extractedAt: new Date().toISOString(),
-        fields: fields.split(",").map((f) => f.trim()),
+        fields: parseFields(fields),
         pages,
       };
 

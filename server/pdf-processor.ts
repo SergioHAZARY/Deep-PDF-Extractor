@@ -4,8 +4,12 @@ import { promisify } from "util";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
+import pLimit from "p-limit";
 
 const execAsync = promisify(exec);
+
+// Concurrency limit for parallel Gemini API calls
+const geminiLimit = pLimit(3);
 
 // Initialize Gemini AI client using Replit AI Integrations
 const ai = new GoogleGenAI({
@@ -45,19 +49,21 @@ async function getPdfPageCount(pdfPath: string): Promise<number> {
 
 /**
  * Convert PDF to images using pdftoppm (poppler)
+ * Uses lower DPI (120) for faster processing while maintaining readability
  */
 async function convertPdfToImages(pdfPath: string, maxPages?: number): Promise<string[]> {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pdf-images-"));
   const outputPrefix = path.join(tempDir, "page");
+  const DPI = 120; // Lower DPI for faster conversion, still readable
 
   try {
     // Build command with optional page limit
-    let cmd = `pdftoppm -png -r 150 "${pdfPath}" "${outputPrefix}"`;
+    let cmd = `pdftoppm -png -r ${DPI} "${pdfPath}" "${outputPrefix}"`;
     if (maxPages && maxPages > 0) {
-      cmd = `pdftoppm -png -r 150 -l ${maxPages} "${pdfPath}" "${outputPrefix}"`;
+      cmd = `pdftoppm -png -r ${DPI} -l ${maxPages} "${pdfPath}" "${outputPrefix}"`;
     }
     
-    console.log(`Converting PDF to images: ${cmd}`);
+    console.log(`Converting PDF to images at ${DPI} DPI: ${cmd}`);
     await execAsync(cmd, { maxBuffer: 50 * 1024 * 1024 });
 
     // Get all generated image files
@@ -96,23 +102,19 @@ async function extractFromPage(
     const base64Image = imageBuffer.toString("base64");
     const mimeType = "image/png";
 
-    const prompt = `You are an expert document analyzer with OCR capabilities. Analyze page ${pageNumber} of this document carefully.
+    const prompt = `You are a fast, precise document OCR system. Extract data from page ${pageNumber}.
 
-Your task is to extract the following information and return it as a JSON object:
+FIELDS TO EXTRACT:
 ${requestedFields}
 
-IMPORTANT INSTRUCTIONS:
-1. Read ALL text in the document, including handwritten text, printed text, and form fields.
-2. For handwritten text, read it carefully character by character.
-3. If a field contains a list of items (like products), return them as an array.
-4. If a field is not found or not applicable to this page, use null.
-5. Include "page_number": ${pageNumber} in your response.
-6. Return ONLY valid JSON, no markdown formatting, no explanations.
+RULES:
+- Read handwritten AND printed text
+- For "products": return array of objects with name, qty, price
+- Use null for missing fields
+- Return ONLY valid JSON, no markdown
 
-Example response format:
-{"page_number": ${pageNumber}, "field1": "value1", "field2": ["item1", "item2"], "field3": null}
-
-Now analyze the document image and extract the requested fields.`;
+RESPOND WITH JSON ONLY:
+{"page_number":${pageNumber},...extracted fields}`;
 
     const response = await ai.models.generateContent({
       model: "gemini-2.5-flash",
@@ -143,23 +145,21 @@ Now analyze the document image and extract the requested fields.`;
     // Try to parse as JSON
     try {
       const parsed = JSON.parse(cleanedText);
-      // Ensure page_number is included
       return {
         page_number: pageNumber,
         ...parsed,
       };
     } catch (parseError) {
-      // If parsing fails, return error with raw text
       return {
         page_number: pageNumber,
-        error: `Could not parse AI response: ${cleanedText.slice(0, 200)}`,
+        error: `Parse error: ${cleanedText.slice(0, 100)}`,
       };
     }
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : "Unknown error";
     return {
       page_number: pageNumber,
-      error: `Failed to analyze page: ${errorMessage}`,
+      error: `API error: ${errorMessage}`,
     };
   }
 }
@@ -203,34 +203,34 @@ export async function processPdf(
       currentPage: 0,
       totalPages,
       status: "analyzing",
-      message: `Found ${totalPages} pages. Starting analysis...`,
+      message: `Found ${totalPages} pages. Processing in parallel...`,
     });
 
-    // Step 2: Process each page
-    const results: PageExtractionResult[] = [];
-
-    for (let i = 0; i < imageFiles.length; i++) {
-      const pageNumber = i + 1;
-
-      onProgress?.({
-        currentPage: pageNumber,
-        totalPages,
-        status: "extracting",
-        message: `Extracting data from page ${pageNumber} of ${totalPages}...`,
+    // Step 2: Process pages in parallel with concurrency limit
+    let completedPages = 0;
+    
+    const extractionPromises = imageFiles.map((imagePath, index) => {
+      const pageNumber = index + 1;
+      
+      return geminiLimit(async () => {
+        const result = await extractFromPage(imagePath, pageNumber, requestedFields);
+        completedPages++;
+        
+        onProgress?.({
+          currentPage: completedPages,
+          totalPages,
+          status: "extracting",
+          message: `Extracted ${completedPages} of ${totalPages} pages...`,
+        });
+        
+        return result;
       });
+    });
 
-      const pageResult = await extractFromPage(
-        imageFiles[i],
-        pageNumber,
-        requestedFields
-      );
-      results.push(pageResult);
-
-      // Small delay to avoid rate limiting
-      if (i < imageFiles.length - 1) {
-        await new Promise((resolve) => setTimeout(resolve, 500));
-      }
-    }
+    const results = await Promise.all(extractionPromises);
+    
+    // Sort results by page number
+    results.sort((a, b) => a.page_number - b.page_number);
 
     onProgress?.({
       currentPage: totalPages,
