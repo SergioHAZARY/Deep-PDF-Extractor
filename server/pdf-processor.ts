@@ -39,8 +39,8 @@ function createLimiter(concurrency: number) {
   };
 }
 
-// Concurrency limit for parallel Gemini API calls (3 concurrent)
-const geminiLimit = createLimiter(3);
+// Concurrency limit for parallel Gemini API calls (5 concurrent for faster processing)
+const geminiLimit = createLimiter(5);
 
 // Initialize Gemini AI client using Replit AI Integrations
 const ai = new GoogleGenAI({
@@ -85,7 +85,7 @@ async function getPdfPageCount(pdfPath: string): Promise<number> {
 async function convertPdfToImages(pdfPath: string, maxPages?: number): Promise<string[]> {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pdf-images-"));
   const outputPrefix = path.join(tempDir, "page");
-  const DPI = 120; // Lower DPI for faster conversion, still readable
+  const DPI = 100; // Lower DPI for faster conversion, still readable for text extraction
 
   try {
     // Build command with optional page limit

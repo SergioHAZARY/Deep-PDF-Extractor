@@ -9,7 +9,7 @@ interface SchemaInputProps {
   disabled?: boolean;
 }
 
-const DEFAULT_ORDER_FIELDS = `num_client, code_avantage, address, date, email, order_number, products[{name, qty, price}], total_price, payment_method, shipping_address, note`;
+const DEFAULT_ORDER_FIELDS = `num_client, code_avantage, nom_client, address, date, email, order_number, products[{name, qty, price}], total_price, payment_method, shipping_address, page, types(cheques ou bons de commande)`;
 
 export function SchemaInput({ value, onChange, disabled }: SchemaInputProps) {
   const handleUseDefault = () => {
