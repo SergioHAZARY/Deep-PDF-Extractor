@@ -39,8 +39,8 @@ function createLimiter(concurrency: number) {
   };
 }
 
-// Concurrency limit for parallel Gemini API calls (5 concurrent for faster processing)
-const geminiLimit = createLimiter(5);
+// Concurrency limit for parallel Gemini API calls (8 concurrent for faster processing)
+const geminiLimit = createLimiter(8);
 
 // Initialize Gemini AI client using Replit AI Integrations
 const ai = new GoogleGenAI({
@@ -85,7 +85,7 @@ async function getPdfPageCount(pdfPath: string): Promise<number> {
 async function convertPdfToImages(pdfPath: string, maxPages?: number): Promise<string[]> {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pdf-images-"));
   const outputPrefix = path.join(tempDir, "page");
-  const DPI = 100; // Lower DPI for faster conversion, still readable for text extraction
+  const DPI = 72; // Low DPI for fastest conversion, sufficient for text extraction
 
   try {
     // Build command with optional page limit
@@ -133,19 +133,7 @@ async function extractFromPage(
     const base64Image = imageBuffer.toString("base64");
     const mimeType = "image/png";
 
-    const prompt = `You are a fast, precise document OCR system. Extract data from page ${pageNumber}.
-
-FIELDS TO EXTRACT:
-${requestedFields}
-
-RULES:
-- Read handwritten AND printed text
-- For "products": return array of objects with name, qty, price
-- Use null for missing fields
-- Return ONLY valid JSON, no markdown
-
-RESPOND WITH JSON ONLY:
-{"page_number":${pageNumber},...extracted fields}`;
+    const prompt = `Extract from page ${pageNumber}: ${requestedFields}. Return JSON only: {"page_number":${pageNumber},...fields}. Use null if missing.`;
 
     const response = await ai.models.generateContent({
       model: "gemini-2.5-flash",
