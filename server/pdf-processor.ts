@@ -173,7 +173,7 @@ RESPOND WITH JSON ONLY:
       .replace(/```\s*/g, "")
       .trim();
 
-    // Try to parse as JSON
+    // Try to parse as JSON, with repair for truncated responses
     try {
       const parsed = JSON.parse(cleanedText);
       return {
@@ -181,10 +181,54 @@ RESPOND WITH JSON ONLY:
         ...parsed,
       };
     } catch (parseError) {
-      return {
-        page_number: pageNumber,
-        error: `Parse error: ${cleanedText.slice(0, 100)}`,
-      };
+      // Try to repair truncated JSON
+      let repairedText = cleanedText;
+      
+      // Count open brackets and braces
+      const openBraces = (repairedText.match(/\{/g) || []).length;
+      const closeBraces = (repairedText.match(/\}/g) || []).length;
+      const openBrackets = (repairedText.match(/\[/g) || []).length;
+      const closeBrackets = (repairedText.match(/\]/g) || []).length;
+      
+      // Check if we're in the middle of a string (odd number of unescaped quotes)
+      const quoteMatches = repairedText.match(/(?<!\\)"/g) || [];
+      if (quoteMatches.length % 2 !== 0) {
+        repairedText += '"';
+      }
+      
+      // Close any open brackets/braces
+      for (let i = 0; i < openBrackets - closeBrackets; i++) {
+        repairedText += ']';
+      }
+      for (let i = 0; i < openBraces - closeBraces; i++) {
+        repairedText += '}';
+      }
+      
+      // Remove trailing comma before closing brace/bracket
+      repairedText = repairedText.replace(/,\s*([}\]])/g, '$1');
+      
+      try {
+        const parsed = JSON.parse(repairedText);
+        return {
+          page_number: pageNumber,
+          ...parsed,
+          _repaired: true,
+        };
+      } catch {
+        // Last resort: extract what we can with regex
+        const extractField = (field: string): string | null => {
+          const regex = new RegExp(`"${field}"\\s*:\\s*"([^"]*)"`, 'i');
+          const match = cleanedText.match(regex);
+          return match ? match[1] : null;
+        };
+        
+        return {
+          page_number: pageNumber,
+          num_client: extractField('num_client'),
+          nom_client: extractField('nom_client'),
+          error: `Partial extraction (response truncated)`,
+        };
+      }
     }
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : "Unknown error";
