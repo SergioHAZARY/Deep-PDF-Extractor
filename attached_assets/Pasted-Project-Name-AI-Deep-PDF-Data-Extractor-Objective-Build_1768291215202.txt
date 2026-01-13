@@ -1,0 +1,107 @@
+Project Name: AI Deep PDF Data Extractor
+
+Objective: Build a web application that allows users to upload multi-page PDFs (order forms and checks). The app should use AI to "deep read" the document, including handwriting, and extract data into a JSON format based on user-defined fields.
+
+Key Features:
+
+PDF to Image Conversion: Use pdf2image or PyMuPDF to convert each PDF page into a high-resolution image so the AI can read small text and handwriting clearly.
+
+Dynamic Field Selection: Provide a UI text area where the user can specify the fields they want (e.g., "Num Client, Total Price, Product List, Date").
+
+AI Integration: Integrate the google-generativeai SDK (Gemini 1.5 Pro). The AI should receive the images page-by-page.
+
+Page-Aware Extraction: The final JSON output must be an array of objects. Each object must include a "page_number" key and the extracted data for that specific page.
+
+Handwriting Recognition: The AI prompt must specifically instruct the model to perform OCR on handwritten text found in the order tables and on the checks.
+
+Tech Stack: Python (Flask or Streamlit), Google Gemini API, and pdf2image.
+
+User Workflow:
+
+User uploads a PDF.
+
+User types the fields they want to extract in a "Schema" box.
+
+User clicks "Process".
+
+The app displays the structured JSON and provides a "Download JSON" button.
+
+Prompt for the AI Engine:
+"You are an expert document analyzer. Look at this image from page {page_num} of a document. Extract the following fields: {user_fields}. Return ONLY a valid JSON object. If a field is handwritten, read it carefully. If a field is missing, return null for that value."
+
+How to set this up on Replit (Manual Steps)
+
+If you are not using the Replit Agent and want to code it yourself, here is the structure you need:
+
+1. Requirements (requirements.txt)
+code
+Text
+download
+content_copy
+expand_less
+flask
+google-generativeai
+pdf2image
+Pillow
+2. The Core Logic (main.py snippet)
+
+This is the logic that handles the "Deep Reading" per page:
+
+code
+Python
+download
+content_copy
+expand_less
+import google.generativeai as genai
+from pdf2image import convert_from_path
+
+# Configure Gemini
+genai.configure(api_key="YOUR_GEMINI_API_KEY")
+model = genai.GenerativeModel('gemini-1.5-pro')
+
+def process_pdf(pdf_path, requested_fields):
+    # 1. Convert PDF to Images for "Deep Looking"
+    images = convert_from_path(pdf_path)
+    full_results = []
+
+    for i, image in enumerate(images):
+        page_num = i + 1
+        
+        # 2. Prepare the AI Prompt
+        prompt = f"""
+        Analyze page {page_num} of this document. 
+        Extract the following information into JSON format:
+        {requested_fields}
+        
+        Requirements:
+        - Read handwritten text accurately.
+        - Include the page number as 'page_number': {page_num}.
+        - Return ONLY valid JSON.
+        """
+        
+        # 3. Send image to AI
+        response = model.generate_content([prompt, image])
+        
+        # 4. Parse and collect
+        try:
+            page_json = response.text.replace('```json', '').replace('```', '')
+            full_results.append(page_json)
+        except:
+            full_results.append({"page_number": page_num, "error": "Could not parse page"})
+
+    return full_results
+Why this works for your specific files:
+
+Handwriting: Gemini 1.5 Pro is specifically trained to understand the relationship between form labels and handwritten values (like the "Atlas For Men" forms you showed).
+
+Checks vs. Forms: By converting to images first, the AI sees the "Check" (Page 1) and the "Order Form" (Page 2) as visual context, allowing it to link the payment on the check to the items on the form.
+
+Page Numbers: By looping through the converted images, the app maintains a strict index of which data came from which page.
+
+To get started on Replit:
+
+Create a new Python Repl.
+
+Open the Tools > Secrets tab.
+
+Add a secret called GEMINI_API_KEY with your key from Google AI Studio.
