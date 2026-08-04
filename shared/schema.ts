@@ -28,6 +28,17 @@ export interface ProcessingProgress {
   message: string;
 }
 
+export type JobStatus = "pending" | "processing" | "complete" | "error";
+
+export interface ExtractionJob {
+  id: string;
+  status: JobStatus;
+  progress: ProcessingProgress | null;
+  result: ExtractionResult | null;
+  error: string | null;
+  createdAt: string;
+}
+
 // Keep user types for compatibility
 export interface User {
   id: string;

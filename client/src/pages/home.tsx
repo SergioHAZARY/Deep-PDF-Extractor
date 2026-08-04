@@ -17,7 +17,7 @@ import { JsonViewer } from "@/components/json-viewer";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { useToast } from "@/hooks/use-toast";
 import { Loader2, Sparkles, FileText, Brain, Download } from "lucide-react";
-import type { ExtractionResult, ProcessingProgress } from "@shared/schema";
+import type { ExtractionResult, ProcessingProgress, ExtractionJob } from "@shared/schema";
 
 export default function Home() {
   const { toast } = useToast();
@@ -49,6 +49,7 @@ export default function Home() {
         message: "Preparing PDF for analysis...",
       });
 
+      // Start the extraction job (returns immediately with a job ID)
       const response = await fetch("/api/extract", {
         method: "POST",
         body: formData,
@@ -59,71 +60,53 @@ export default function Home() {
         throw new Error(error.error || "Failed to process PDF");
       }
 
-      // Handle SSE streaming for progress with proper line buffering
-      if (response.headers.get("content-type")?.includes("text/event-stream")) {
-        const reader = response.body?.getReader();
-        const decoder = new TextDecoder();
-        let fullResult: ExtractionResult | null = null;
-        let buffer = "";
-
-        if (reader) {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-
-            // Append new chunk to buffer
-            buffer += decoder.decode(value, { stream: true });
-            
-            // Process complete lines from buffer
-            const lines = buffer.split("\n");
-            // Keep the last potentially incomplete line in buffer
-            buffer = lines.pop() || "";
-
-            for (const line of lines) {
-              if (line.startsWith("data: ")) {
-                try {
-                  const data = JSON.parse(line.slice(6));
-                  if (data.type === "progress") {
-                    setProgress(data.progress);
-                  } else if (data.type === "result") {
-                    fullResult = data.result;
-                    setProgress({
-                      currentPage: data.result.totalPages,
-                      totalPages: data.result.totalPages,
-                      status: "complete",
-                      message: "Extraction complete!",
-                    });
-                  } else if (data.type === "error") {
-                    throw new Error(data.error);
-                  }
-                } catch (e) {
-                  // JSON parse error - this shouldn't happen with proper buffering
-                  console.warn("SSE parse error:", e);
-                }
-              }
-            }
-          }
-          
-          // Process any remaining data in buffer
-          if (buffer.startsWith("data: ")) {
-            try {
-              const data = JSON.parse(buffer.slice(6));
-              if (data.type === "result") {
-                fullResult = data.result;
-              }
-            } catch (e) {
-              // Ignore parse errors for final chunk
-            }
-          }
-        }
-
-        if (!fullResult) {
-          throw new Error("No result received");
-        }
-        return fullResult;
+      const { jobId } = await response.json();
+      if (!jobId) {
+        throw new Error("No job ID received");
       }
 
-      return response.json();
+      // Poll the job status until it completes or fails
+      const POLL_INTERVAL_MS = 2000;
+      let notFoundCount = 0;
+
+      while (true) {
+        await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+
+        let job: ExtractionJob;
+        try {
+          const jobResponse = await fetch(`/api/jobs/${jobId}`);
+          if (jobResponse.status === 404) {
+            // Tolerate a few 404s (e.g. transient proxy issues), then give up
+            notFoundCount++;
+            if (notFoundCount >= 3) {
+              throw new Error("Job not found - it may have expired");
+            }
+            continue;
+          }
+          if (!jobResponse.ok) {
+            // Transient server/network error - keep polling
+            continue;
+          }
+          notFoundCount = 0;
+          job = await jobResponse.json();
+        } catch (e) {
+          if (e instanceof Error && e.message.includes("expired")) throw e;
+          // Network hiccup - keep polling
+          continue;
+        }
+
+        if (job.progress) {
+          setProgress(job.progress);
+        }
+
+        if (job.status === "complete" && job.result) {
+          return job.result;
+        }
+
+        if (job.status === "error") {
+          throw new Error(job.error || "Extraction failed");
+        }
+      }
     },
     onSuccess: (data) => {
       setResult(data);
@@ -262,7 +245,7 @@ export default function Home() {
                       <SelectItem value="30">First 30 pages</SelectItem>
                       <SelectItem value="40">First 40 pages (recommended)</SelectItem>
                       <SelectItem value="60">First 60 pages</SelectItem>
-                      <SelectItem value="all">All pages (may timeout on large PDFs)</SelectItem>
+                      <SelectItem value="all">All pages</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
