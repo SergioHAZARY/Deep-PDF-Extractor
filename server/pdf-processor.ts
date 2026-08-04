@@ -39,8 +39,45 @@ function createLimiter(concurrency: number) {
   };
 }
 
-// Concurrency limit for parallel Gemini API calls (8 concurrent for faster processing)
-const geminiLimit = createLimiter(8);
+// Concurrency limit for parallel Gemini API calls
+// (6 concurrent — balance between speed and rate limits)
+const geminiLimit = createLimiter(6);
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function isRateLimitError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return (
+    msg.includes("RATELIMIT_EXCEEDED") ||
+    msg.includes("RESOURCE_EXHAUSTED") ||
+    msg.includes("429")
+  );
+}
+
+/**
+ * Call Gemini with automatic retry + exponential backoff on rate-limit errors
+ */
+async function generateWithRetry(
+  request: Parameters<typeof ai.models.generateContent>[0],
+  maxRetries = 5
+): Promise<Awaited<ReturnType<typeof ai.models.generateContent>>> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await ai.models.generateContent(request);
+    } catch (error) {
+      lastError = error;
+      if (!isRateLimitError(error) || attempt === maxRetries) {
+        throw error;
+      }
+      // Exponential backoff with jitter: ~2s, 4s, 8s, 16s, 32s
+      const delay = Math.min(2000 * 2 ** attempt, 32000) + Math.random() * 1000;
+      console.warn(`Rate limited, retrying in ${Math.round(delay / 1000)}s (attempt ${attempt + 1}/${maxRetries})...`);
+      await sleep(delay);
+    }
+  }
+  throw lastError;
+}
 
 // Initialize Gemini AI client using Replit AI Integrations
 const ai = new GoogleGenAI({
@@ -169,7 +206,7 @@ Notes:
 - Read handwritten text carefully, including cursive French handwriting.
 - For "somme_en_toutes_lettres" (amount written in words on a cheque, e.g. "Trente neuf euro quatre vingt huit"), transcribe the handwritten words exactly as written.`;
 
-    const response = await ai.models.generateContent({
+    const response = await generateWithRetry({
       model: "gemini-2.5-flash",
       contents: [
         {
