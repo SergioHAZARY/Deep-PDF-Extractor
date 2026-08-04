@@ -39,6 +39,20 @@ export function JsonViewer({ result }: JsonViewerProps) {
     URL.revokeObjectURL(url);
   };
 
+  const downloadCsv = () => {
+    const timestamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, "_");
+    const filename = `extracted_data_${timestamp}.csv`;
+    const blob = new Blob(["\uFEFF" + buildCsv(result.pages)], {
+      type: "text/csv;charset=utf-8;",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div className="space-y-4 rounded-lg border bg-card">
       {/* Header */}
@@ -77,6 +91,10 @@ export function JsonViewer({ result }: JsonViewerProps) {
               <Copy className="mr-2 h-4 w-4" />
             )}
             {copied ? "Copied" : "Copy"}
+          </Button>
+          <Button variant="outline" size="sm" onClick={downloadCsv} data-testid="button-download-csv">
+            <Download className="mr-2 h-4 w-4" />
+            Download CSV
           </Button>
           <Button size="sm" onClick={downloadJson} data-testid="button-download">
             <Download className="mr-2 h-4 w-4" />
@@ -178,6 +196,43 @@ function PageAccordionItem({
       </AccordionContent>
     </AccordionItem>
   );
+}
+
+function csvCell(value: unknown): string {
+  let s: string;
+  if (value === null || value === undefined) {
+    s = "";
+  } else if (Array.isArray(value) || typeof value === "object") {
+    s = JSON.stringify(value);
+  } else {
+    s = String(value);
+  }
+  if (/[",;\n\r]/.test(s)) {
+    s = `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+function buildCsv(pages: PageResult[]): string {
+  // Collect all field names across pages, keeping first-seen order,
+  // with page_number first and error last
+  const keys: string[] = [];
+  for (const page of pages) {
+    for (const key of Object.keys(page)) {
+      if (!keys.includes(key)) keys.push(key);
+    }
+  }
+  const ordered = [
+    "page_number",
+    ...keys.filter((k) => k !== "page_number" && k !== "error"),
+    ...(keys.includes("error") ? ["error"] : []),
+  ];
+
+  const lines = [ordered.map(csvCell).join(";")];
+  for (const page of pages) {
+    lines.push(ordered.map((k) => csvCell((page as Record<string, unknown>)[k])).join(";"));
+  }
+  return lines.join("\r\n");
 }
 
 function formatValue(value: unknown): string {
