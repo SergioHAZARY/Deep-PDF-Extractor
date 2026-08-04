@@ -163,26 +163,55 @@ async function convertPdfToImages(pdfPath: string, maxPages?: number): Promise<s
 // Separate low-concurrency limiter for CPU-heavy OSD/rotation work
 const rotationLimit = createLimiter(2);
 
-async function autoRotateImage(imagePath: string): Promise<void> {
+async function detectRotation(imagePath: string): Promise<number | null> {
   try {
     const { stdout, stderr } = await execAsync(
       `tesseract "${imagePath}" - --psm 0`,
       { maxBuffer: 5 * 1024 * 1024 }
     );
-    const output = `${stdout}\n${stderr}`;
-    const match = output.match(/Rotate:\s*(\d+)/);
-    const angle = match ? parseInt(match[1]) : 0;
+    const match = `${stdout}\n${stderr}`.match(/Rotate:\s*(\d+)/);
+    return match ? parseInt(match[1]) : null;
+  } catch {
+    return null; // e.g. "Too few characters" on sparse pages
+  }
+}
+
+/**
+ * Returns the applied rotation angle (0 if none), or null if detection failed.
+ */
+async function autoRotateImage(imagePath: string, fallbackAngle?: number): Promise<number | null> {
+  try {
+    let angle = await detectRotation(imagePath);
+
+    // Fallback: OSD often fails on sparse/low-res pages ("Too few characters").
+    // Retry on a 2x upscaled copy which gives tesseract more to work with.
+    if (angle === null) {
+      const upscaled = imagePath.replace(/\.png$/, "_osd.png");
+      try {
+        await execAsync(`magick "${imagePath}" -resize 200% "${upscaled}"`);
+        angle = await detectRotation(upscaled);
+      } finally {
+        fs.rmSync(upscaled, { force: true });
+      }
+    }
+
+    // Last resort: use the document-level majority orientation if provided
+    // (scanned batches are usually rotated uniformly)
+    if (angle === null && fallbackAngle !== undefined) {
+      angle = fallbackAngle;
+      console.log(`Using document-level fallback rotation ${angle}° for ${path.basename(imagePath)}`);
+    }
 
     if (angle && angle % 360 !== 0) {
       // tesseract "Rotate" = degrees to rotate the image clockwise to fix it
       await execAsync(`magick "${imagePath}" -rotate ${angle} "${imagePath}"`);
       console.log(`Auto-rotated ${path.basename(imagePath)} by ${angle}°`);
     }
+    return angle;
   } catch (e) {
-    // Orientation detection is best-effort (e.g. pages with too little text);
-    // keep the original image on failure
     const msg = e instanceof Error ? e.message : String(e);
     console.warn(`Orientation detection skipped for ${path.basename(imagePath)}: ${msg.slice(0, 200)}`);
+    return null;
   }
 }
 
@@ -342,14 +371,38 @@ export async function processPdf(
 
     // Step 2: Process pages in parallel with concurrency limit
     let completedPages = 0;
-    
+
+    // Rolling tally of detected orientations for document-level fallback:
+    // scanned batches are usually rotated uniformly, so when detection fails
+    // on a sparse page we reuse the majority angle detected so far.
+    const rotationTally = new Map<number, number>();
+    const getMajorityRotation = (): number | undefined => {
+      let best: number | undefined;
+      let bestCount = 0;
+      let total = 0;
+      rotationTally.forEach((count, angle) => {
+        total += count;
+        if (count > bestCount) {
+          bestCount = count;
+          best = angle;
+        }
+      });
+      // Only trust the majority once we have a few samples
+      return total >= 3 ? best : undefined;
+    };
+
     const extractionPromises = imageFiles.map((imagePath, index) => {
       const pageNumber = index + 1;
       
       return geminiLimit(async () => {
         // Fix upside-down / sideways pages before sending to the AI
         // (bounded separately so CPU work doesn't saturate the server)
-        await rotationLimit(() => autoRotateImage(imagePath));
+        await rotationLimit(async () => {
+          const angle = await autoRotateImage(imagePath, getMajorityRotation());
+          if (angle !== null) {
+            rotationTally.set(angle, (rotationTally.get(angle) || 0) + 1);
+          }
+        });
         const result = await extractFromPage(imagePath, pageNumber, requestedFields);
         completedPages++;
         
