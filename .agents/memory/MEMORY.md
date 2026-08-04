@@ -1,0 +1,1 @@
+- [Prod bundling & deploy limits](prod-deploy-lessons.md) — ESM-only npm packages break the CJS server bundle; deployed HTTP requests time out ~5 min; declare all CLI tools (tesseract, imagemagick, poppler) as Nix deps.

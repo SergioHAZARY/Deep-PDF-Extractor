@@ -120,6 +120,36 @@ async function convertPdfToImages(pdfPath: string, maxPages?: number): Promise<s
 }
 
 /**
+ * Detect page orientation with tesseract OSD and auto-rotate the image
+ * so upside-down or sideways pages become readable in portrait.
+ */
+// Separate low-concurrency limiter for CPU-heavy OSD/rotation work
+const rotationLimit = createLimiter(2);
+
+async function autoRotateImage(imagePath: string): Promise<void> {
+  try {
+    const { stdout, stderr } = await execAsync(
+      `tesseract "${imagePath}" - --psm 0`,
+      { maxBuffer: 5 * 1024 * 1024 }
+    );
+    const output = `${stdout}\n${stderr}`;
+    const match = output.match(/Rotate:\s*(\d+)/);
+    const angle = match ? parseInt(match[1]) : 0;
+
+    if (angle && angle % 360 !== 0) {
+      // tesseract "Rotate" = degrees to rotate the image clockwise to fix it
+      await execAsync(`magick "${imagePath}" -rotate ${angle} "${imagePath}"`);
+      console.log(`Auto-rotated ${path.basename(imagePath)} by ${angle}°`);
+    }
+  } catch (e) {
+    // Orientation detection is best-effort (e.g. pages with too little text);
+    // keep the original image on failure
+    const msg = e instanceof Error ? e.message : String(e);
+    console.warn(`Orientation detection skipped for ${path.basename(imagePath)}: ${msg.slice(0, 200)}`);
+  }
+}
+
+/**
  * Extract data from a single page image using Gemini AI
  */
 async function extractFromPage(
@@ -133,7 +163,11 @@ async function extractFromPage(
     const base64Image = imageBuffer.toString("base64");
     const mimeType = "image/png";
 
-    const prompt = `Extract from page ${pageNumber}: ${requestedFields}. Return JSON only: {"page_number":${pageNumber},...fields}. Use null if missing.`;
+    const prompt = `Extract from page ${pageNumber}: ${requestedFields}. Return JSON only: {"page_number":${pageNumber},...fields}. Use null if missing.
+Notes:
+- If the page appears rotated or upside down, mentally rotate it and still extract the data.
+- Read handwritten text carefully, including cursive French handwriting.
+- For "somme_en_toutes_lettres" (amount written in words on a cheque, e.g. "Trente neuf euro quatre vingt huit"), transcribe the handwritten words exactly as written.`;
 
     const response = await ai.models.generateContent({
       model: "gemini-2.5-flash",
@@ -276,6 +310,9 @@ export async function processPdf(
       const pageNumber = index + 1;
       
       return geminiLimit(async () => {
+        // Fix upside-down / sideways pages before sending to the AI
+        // (bounded separately so CPU work doesn't saturate the server)
+        await rotationLimit(() => autoRotateImage(imagePath));
         const result = await extractFromPage(imagePath, pageNumber, requestedFields);
         completedPages++;
         
