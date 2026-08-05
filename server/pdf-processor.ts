@@ -233,7 +233,10 @@ async function extractFromPage(
 Notes:
 - If the page appears rotated or upside down, mentally rotate it and still extract the data.
 - Read handwritten text carefully, including cursive French handwriting.
-- For "somme_en_toutes_lettres" (amount written in words on a cheque, e.g. "Trente neuf euro quatre vingt huit"), transcribe the handwritten words exactly as written.`;
+- For "somme_en_toutes_lettres" (amount written in words on a cheque, e.g. "Trente neuf euro quatre vingt huit"), transcribe the handwritten words exactly as written.
+- For "montant_chiffres": the numeric amount written in the box on the right of a cheque (e.g. "64,87 €" or "126,72"), as a string exactly as written.
+- For "montant_verifie": cross-check the amount in words against the numeric amount. Return the confirmed amount as a number (e.g. 64.87). If words and digits disagree or the words are unreadable, use the numeric amount from the box. If both are missing, use null.
+- For "montant_concordance": true if the amount in words matches the numeric amount, false if they differ, null if either is missing.`;
 
     const response = await generateWithRetry({
       model: "gemini-2.5-flash",
