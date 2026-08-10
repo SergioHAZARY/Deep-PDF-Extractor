@@ -4,10 +4,46 @@ import multer from "multer";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
-import { processPdf } from "./pdf-processor";
+import {
+  processPdf,
+  processImages,
+  convertPdfToImages,
+  createRotationState,
+  type RotationState,
+  type PageExtractionResult,
+} from "./pdf-processor";
 import { storage } from "./storage";
 import { createJob, getJob, updateJobProgress, completeJob, failJob } from "./jobs";
 import type { ExtractionResult, ProcessingProgress } from "@shared/schema";
+
+// Context for jobs fed by client-side PDF batches (upload overlapped with processing)
+interface BatchJobContext {
+  fields: string;
+  filename: string;
+  totalPages: number;
+  rotation: RotationState;
+  results: PageExtractionResult[];
+  completedPages: number;
+  batchPromises: Promise<void>[];
+  receivedStartPages: Set<number>;
+  closed: boolean;
+  failed: boolean;
+  lastActivity: number;
+}
+const batchJobs = new Map<string, BatchJobContext>();
+
+// Safety net: drop batch contexts abandoned mid-upload (client crashed or
+// fell back to the legacy path) so they don't leak memory.
+const BATCH_JOB_TTL_MS = 30 * 60 * 1000;
+setInterval(() => {
+  const now = Date.now();
+  batchJobs.forEach((ctx, id) => {
+    if (!ctx.closed && now - ctx.lastActivity > BATCH_JOB_TTL_MS) {
+      failJob(id, "Upload abandoned (no batches received for 30 minutes)");
+      batchJobs.delete(id);
+    }
+  });
+}, 60 * 1000).unref?.();
 
 // Configure multer for file uploads
 const upload = multer({
@@ -131,6 +167,161 @@ export async function registerRoutes(
     runExtractionJob(job.id, file.path, file.originalname, fields, maxPages);
 
     res.status(202).json({ jobId: job.id });
+  });
+
+  // --- Batched upload flow: overlap upload with conversion/extraction ---
+
+  // Step 1: create the job (JSON, no file yet)
+  app.post("/api/extract/start", (req, res) => {
+    const { fields, filename, totalPages } = req.body ?? {};
+    if (!fields || typeof fields !== "string" || !fields.trim()) {
+      return res.status(400).json({ error: "Please specify fields to extract" });
+    }
+    const total = parseInt(totalPages, 10);
+    if (!Number.isFinite(total) || total <= 0) {
+      return res.status(400).json({ error: "totalPages is required" });
+    }
+
+    const job = createJob();
+    batchJobs.set(job.id, {
+      fields: fields.trim(),
+      filename: typeof filename === "string" && filename ? filename : "document.pdf",
+      totalPages: total,
+      rotation: createRotationState(),
+      results: [],
+      completedPages: 0,
+      batchPromises: [],
+      receivedStartPages: new Set(),
+      closed: false,
+      failed: false,
+      lastActivity: Date.now(),
+    });
+    updateJobProgress(job.id, {
+      currentPage: 0,
+      totalPages: total,
+      status: "converting",
+      message: "Receiving pages...",
+    });
+    res.status(201).json({ jobId: job.id });
+  });
+
+  // Step 2: receive a batch of pages (a sub-PDF) and process it in background
+  app.post("/api/extract/:id/batch", upload.single("pdf"), (req, res) => {
+    const ctx = batchJobs.get(req.params.id);
+    const file = req.file;
+    if (!ctx) {
+      if (file) fs.unlinkSync(file.path);
+      return res.status(404).json({ error: "Job not found" });
+    }
+    if (!file) {
+      return res.status(400).json({ error: "No PDF batch uploaded" });
+    }
+    const startPage = parseInt(req.body.startPage, 10);
+    if (!Number.isFinite(startPage) || startPage <= 0 || startPage > ctx.totalPages) {
+      fs.unlinkSync(file.path);
+      return res.status(400).json({ error: "startPage is required and must be within totalPages" });
+    }
+    if (ctx.closed) {
+      fs.unlinkSync(file.path);
+      return res.status(409).json({ error: "Job already finalized" });
+    }
+    if (ctx.receivedStartPages.has(startPage)) {
+      fs.unlinkSync(file.path);
+      return res.status(409).json({ error: `Duplicate batch for startPage ${startPage}` });
+    }
+    ctx.receivedStartPages.add(startPage);
+    ctx.lastActivity = Date.now();
+
+    const jobId = req.params.id;
+    const work = (async () => {
+      try {
+        const images = await convertPdfToImages(file.path);
+        const tempDir = images[0] ? path.dirname(images[0]) : "";
+        try {
+          const results = await processImages(
+            images,
+            startPage,
+            ctx.fields,
+            ctx.rotation,
+            () => {
+              ctx.completedPages++;
+              updateJobProgress(jobId, {
+                currentPage: ctx.completedPages,
+                totalPages: ctx.totalPages,
+                status: "extracting",
+                message: `Extracted ${ctx.completedPages} of ${ctx.totalPages} pages...`,
+              });
+            }
+          );
+          ctx.results.push(...results);
+        } finally {
+          if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+      } catch (error) {
+        ctx.failed = true;
+        const msg = error instanceof Error ? error.message : "Unknown error";
+        console.error(`[job ${jobId}] Batch (page ${startPage}) failed: ${msg}`);
+        failJob(jobId, msg);
+        batchJobs.delete(jobId);
+      } finally {
+        try { fs.unlinkSync(file.path); } catch {}
+      }
+    })();
+    ctx.batchPromises.push(work);
+
+    // Respond immediately so the client can start uploading the next batch
+    res.status(202).json({ ok: true });
+  });
+
+  // Step 3: all batches sent — finalize when processing completes
+  app.post("/api/extract/:id/finish", (req, res) => {
+    const ctx = batchJobs.get(req.params.id);
+    if (!ctx) {
+      return res.status(404).json({ error: "Job not found" });
+    }
+    if (ctx.closed) {
+      return res.status(409).json({ error: "Job already finalized" });
+    }
+    const jobId = req.params.id;
+    const expectedBatches = parseInt(req.body?.totalBatches, 10);
+    if (Number.isFinite(expectedBatches) && expectedBatches !== ctx.batchPromises.length) {
+      failJob(jobId, `Expected ${expectedBatches} batches but received ${ctx.batchPromises.length}`);
+      batchJobs.delete(jobId);
+      return res.status(400).json({ error: "Batch count mismatch" });
+    }
+    ctx.closed = true; // no more batches accepted
+
+    (async () => {
+      try {
+        await Promise.all(ctx.batchPromises);
+        if (ctx.failed) return;
+        const pages = ctx.results.slice().sort((a, b) => a.page_number - b.page_number);
+        // Require exact coverage 1..totalPages: no gaps, no duplicates
+        const seen = new Set(pages.map((p) => p.page_number));
+        if (pages.length !== ctx.totalPages || seen.size !== pages.length) {
+          throw new Error(
+            `Incomplete extraction: got ${pages.length} pages (${seen.size} unique), expected ${ctx.totalPages}`
+          );
+        }
+        const result: ExtractionResult = {
+          filename: ctx.filename,
+          totalPages: pages.length,
+          extractedAt: new Date().toISOString(),
+          fields: parseFields(ctx.fields),
+          pages,
+        };
+        await storage.saveExtraction(result);
+        completeJob(jobId, result);
+        console.log(`[job ${jobId}] Batched extraction complete: ${pages.length} pages`);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : "Unknown error";
+        failJob(jobId, msg);
+      } finally {
+        batchJobs.delete(jobId);
+      }
+    })();
+
+    res.json({ ok: true });
   });
 
   // Job status polling endpoint

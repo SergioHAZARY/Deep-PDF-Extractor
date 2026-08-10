@@ -15,17 +15,33 @@ const FIELDS =
   "num_client, nom_client, check_number, somme_en_toutes_lettres, montant_chiffres, montant_verifie, montant_concordance";
 const OUT_DIR = "/tmp/bench-results";
 
-const VARIANTS: Record<string, { thinkingBudget?: number }> = {
+// The user's full production field list (41 fields) and the reduced list (15)
+const FIELDS_FULL =
+  "num_client, code_avantage, nom_client, address, date, email, order_number, products, total_price, payment_method, shipping_address, page, type, bank_name, bank_services, branch_name, branch_code, branch_phone, account_number, beneficiary_name, beneficiary_address, check_number, amount, somme_en_toutes_lettres, montant_chiffres, montant_verifie, montant_concordance, company_name, company_address, valid_until, date_anniversaire, portable, contact_phone, contact_hours, suivi_commande_phone, website, montant_articles, frais_envoi, service_rapide_option, return_policy, gift_offer";
+const FIELDS_REDUCED =
+  "num_client, nom_client, address, order_number, products, total_price, type, bank_name, check_number, amount, somme_en_toutes_lettres, montant_chiffres, montant_verifie, montant_concordance";
+// products replaced by a lightweight page-type signal
+const FIELDS_NOPRODUCTS =
+  "num_client, nom_client, address, order_number, has_products (true if the page is an order form listing products, else false), total_price, type, bank_name, check_number, amount, somme_en_toutes_lettres, montant_chiffres, montant_verifie, montant_concordance";
+
+const VARIANTS: Record<string, { thinkingBudget?: number; fields?: string }> = {
   baseline: {}, // model default (dynamic thinking) = max quality reference
   baseline2: {}, // same config again -> measures run-to-run noise
   nothink: { thinkingBudget: 0 },
   think512: { thinkingBudget: 512 },
+  newrot: {}, // same config, after sample-first rotation change -> zero-diff proof
+  fieldsfull: { fields: FIELDS_FULL },
+  fieldsfull2: { fields: FIELDS_FULL },
+  fieldsreduced: { fields: FIELDS_REDUCED },
+  fieldsreduced2: { fields: FIELDS_REDUCED },
+  fieldsnoproducts: { fields: FIELDS_NOPRODUCTS },
+  fieldsnoproducts2: { fields: FIELDS_NOPRODUCTS },
 };
 
 async function run(name: string) {
   const opts = VARIANTS[name];
   const t0 = Date.now();
-  const pages = await processPdf(PDF, FIELDS, undefined, PAGES, opts);
+  const pages = await processPdf(PDF, opts.fields ?? FIELDS, undefined, PAGES, opts);
   const secs = (Date.now() - t0) / 1000;
   fs.mkdirSync(OUT_DIR, { recursive: true });
   fs.writeFileSync(`${OUT_DIR}/${name}.json`, JSON.stringify({ secs, pages }, null, 2));

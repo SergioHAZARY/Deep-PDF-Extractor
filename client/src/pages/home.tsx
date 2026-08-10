@@ -18,6 +18,76 @@ import { ThemeToggle } from "@/components/theme-toggle";
 import { useToast } from "@/hooks/use-toast";
 import { Loader2, Sparkles, FileText, Brain, Download } from "lucide-react";
 import type { ExtractionResult, ProcessingProgress, ExtractionJob } from "@shared/schema";
+import { PDFDocument } from "pdf-lib";
+
+// Pages per upload batch: the server starts converting/extracting batch 1
+// while batch 2 is still uploading, so upload and processing overlap.
+const UPLOAD_BATCH_PAGES = 20;
+
+const formatMo = (bytes: number) =>
+  (bytes / (1024 * 1024)).toFixed(1).replace(".", ",");
+
+/** Upload with real progress (fetch does not expose upload progress). */
+function xhrUpload(
+  url: string,
+  formData: FormData,
+  onProgress?: (loaded: number) => void
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) onProgress?.(e.loaded);
+    };
+    xhr.onload = () => {
+      let json: Record<string, unknown> = {};
+      try {
+        json = JSON.parse(xhr.responseText || "{}");
+      } catch {
+        // non-JSON response
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(json);
+      } else {
+        reject(new Error((json.error as string) || `Upload failed (${xhr.status})`));
+      }
+    };
+    xhr.onerror = () => reject(new Error("Network error during upload"));
+    xhr.send(formData);
+  });
+}
+
+/**
+ * Split the PDF in the browser into batches of pages, WITHOUT re-encoding:
+ * pdf-lib copyPages copies page objects as-is, so scanned images stay
+ * strictly identical. Returns null if anything goes wrong (caller falls
+ * back to uploading the whole file).
+ */
+async function splitPdfIntoBatches(
+  file: File,
+  pagesWanted: number
+): Promise<{ batches: Blob[]; totalPages: number } | null> {
+  try {
+    const bytes = await file.arrayBuffer();
+    const src = await PDFDocument.load(bytes, { ignoreEncryption: true });
+    const pageCount = src.getPageCount();
+    const limit = Math.min(pagesWanted, pageCount);
+    const batches: Blob[] = [];
+    for (let start = 0; start < limit; start += UPLOAD_BATCH_PAGES) {
+      const end = Math.min(start + UPLOAD_BATCH_PAGES, limit);
+      const doc = await PDFDocument.create();
+      const indices = Array.from({ length: end - start }, (_, i) => start + i);
+      const pages = await doc.copyPages(src, indices);
+      pages.forEach((p) => doc.addPage(p));
+      const saved = await doc.save();
+      batches.push(new Blob([new Uint8Array(saved)], { type: "application/pdf" }));
+    }
+    return batches.length > 0 ? { batches, totalPages: limit } : null;
+  } catch (e) {
+    console.warn("Client-side PDF split failed, falling back to full upload:", e);
+    return null;
+  }
+}
 
 export default function Home() {
   const { toast } = useToast();
@@ -37,30 +107,71 @@ export default function Home() {
       fields: string;
       maxPages: string;
     }): Promise<ExtractionResult> => {
-      const formData = new FormData();
-      formData.append("pdf", file);
-      formData.append("fields", fields);
-      formData.append("maxPages", maxPages === "all" ? "0" : maxPages);
+      const pagesWanted = maxPages === "all" ? Number.MAX_SAFE_INTEGER : parseInt(maxPages, 10);
 
-      setProgress({
-        currentPage: 0,
-        totalPages: 0,
-        status: "converting",
-        message: "Preparing PDF for analysis...",
-      });
+      const setUploadProgress = (sentBytes: number, totalBytes: number) => {
+        setProgress({
+          currentPage: 0,
+          totalPages: 0,
+          status: "uploading",
+          message: `Envoi du fichier — ${formatMo(sentBytes)} Mo sur ${formatMo(totalBytes)}`,
+        });
+      };
 
-      // Start the extraction job (returns immediately with a job ID)
-      const response = await fetch("/api/extract", {
-        method: "POST",
-        body: formData,
-      });
+      setUploadProgress(0, file.size);
 
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.error || "Failed to process PDF");
+      // Preferred path: split in the browser and overlap upload with processing.
+      // Only the requested pages are sent (a few MB instead of the whole file).
+      let jobId: string | undefined;
+      const split = await splitPdfIntoBatches(file, pagesWanted);
+
+      if (split) {
+        const { batches, totalPages } = split;
+        try {
+          const startRes = await fetch("/api/extract/start", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ fields, filename: file.name, totalPages }),
+          });
+          if (!startRes.ok) throw new Error("Failed to start job");
+          jobId = (await startRes.json()).jobId;
+
+          const totalBytes = batches.reduce((sum, b) => sum + b.size, 0);
+          let sentBytes = 0;
+          for (let i = 0; i < batches.length; i++) {
+            const fd = new FormData();
+            fd.append("pdf", batches[i], `batch-${i + 1}.pdf`);
+            fd.append("startPage", String(i * UPLOAD_BATCH_PAGES + 1));
+            await xhrUpload(`/api/extract/${jobId}/batch`, fd, (loaded) =>
+              setUploadProgress(sentBytes + loaded, totalBytes)
+            );
+            sentBytes += batches[i].size;
+          }
+          const finishRes = await fetch(`/api/extract/${jobId}/finish`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ totalBatches: batches.length }),
+          });
+          if (!finishRes.ok) throw new Error("Failed to finalize job");
+        } catch (e) {
+          console.warn("Batched upload failed, falling back to full upload:", e);
+          jobId = undefined;
+        }
       }
 
-      const { jobId } = await response.json();
+      // Fallback: upload the whole PDF in one request (legacy path),
+      // still with a real upload progress bar.
+      if (!jobId) {
+        const formData = new FormData();
+        formData.append("pdf", file);
+        formData.append("fields", fields);
+        formData.append("maxPages", maxPages === "all" ? "0" : maxPages);
+        const json = await xhrUpload("/api/extract", formData, (loaded) =>
+          setUploadProgress(loaded, file.size)
+        );
+        jobId = json.jobId as string | undefined;
+      }
+
       if (!jobId) {
         throw new Error("No job ID received");
       }

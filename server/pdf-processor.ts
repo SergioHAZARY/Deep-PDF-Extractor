@@ -39,9 +39,13 @@ function createLimiter(concurrency: number) {
   };
 }
 
-// Concurrency limit for parallel Gemini API calls
-// (8 concurrent — retries with backoff absorb occasional rate limits)
-const geminiLimit = createLimiter(8);
+// Concurrency limit for parallel Gemini API calls.
+// Rotation is no longer on the critical path (sample-first strategy below),
+// so this is the real throughput ceiling. Benchmarked: see GEMINI_CONCURRENCY.
+// Benchmarked on the 30-page reference: 8→30s, 12→24s, 16→18s (0 rate-limit
+// retries), 20→41 retries/25s, 24→120 retries/82s. 16 is the ceiling.
+const GEMINI_CONCURRENCY = Number(process.env.GEMINI_CONCURRENCY || "16");
+const geminiLimit = createLimiter(GEMINI_CONCURRENCY);
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -53,6 +57,9 @@ function isRateLimitError(error: unknown): boolean {
     msg.includes("429")
   );
 }
+
+// Counters for observability (reported per process run in logs)
+let rateLimitRetries = 0;
 
 /**
  * Call Gemini with automatic retry + exponential backoff on rate-limit errors
@@ -70,6 +77,7 @@ async function generateWithRetry(
       if (!isRateLimitError(error) || attempt === maxRetries) {
         throw error;
       }
+      rateLimitRetries++;
       // Exponential backoff with jitter: ~2s, 4s, 8s, 16s, 32s
       const delay = Math.min(2000 * 2 ** attempt, 32000) + Math.random() * 1000;
       console.warn(`Rate limited, retrying in ${Math.round(delay / 1000)}s (attempt ${attempt + 1}/${maxRetries})...`);
@@ -106,7 +114,7 @@ export interface ProgressCallback {
 /**
  * Get total pages in PDF
  */
-async function getPdfPageCount(pdfPath: string): Promise<number> {
+export async function getPdfPageCount(pdfPath: string): Promise<number> {
   try {
     const { stdout } = await execAsync(`pdfinfo "${pdfPath}" | grep Pages | awk '{print $2}'`);
     return parseInt(stdout.trim()) || 0;
@@ -117,9 +125,8 @@ async function getPdfPageCount(pdfPath: string): Promise<number> {
 
 /**
  * Convert PDF to images using pdftoppm (poppler)
- * Uses lower DPI (120) for faster processing while maintaining readability
  */
-async function convertPdfToImages(pdfPath: string, maxPages?: number): Promise<string[]> {
+export async function convertPdfToImages(pdfPath: string, maxPages?: number): Promise<string[]> {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pdf-images-"));
   const outputPrefix = path.join(tempDir, "page");
   const DPI = 72; // Low DPI for fastest conversion, sufficient for text extraction
@@ -131,7 +138,7 @@ async function convertPdfToImages(pdfPath: string, maxPages?: number): Promise<s
     if (maxPages && maxPages > 0) {
       cmd = `pdftoppm -jpeg -jpegopt quality=85 -r ${DPI} -l ${maxPages} "${pdfPath}" "${outputPrefix}"`;
     }
-    
+
     console.log(`Converting PDF to images at ${DPI} DPI: ${cmd}`);
     await execAsync(cmd, { maxBuffer: 50 * 1024 * 1024 });
 
@@ -157,14 +164,60 @@ async function convertPdfToImages(pdfPath: string, maxPages?: number): Promise<s
   }
 }
 
-/**
- * Detect page orientation with tesseract OSD and auto-rotate the image
- * so upside-down or sideways pages become readable in portrait.
- */
+/* ------------------------------------------------------------------ */
+/* Rotation: sample-first strategy                                     */
+/*                                                                     */
+/* Scanned batches are oriented uniformly, so instead of running       */
+/* tesseract OSD on every page (which capped effective parallelism at  */
+/* rotationLimit=4), we OSD only the first ROTATION_SAMPLE_PAGES.      */
+/* If a clear majority emerges, the remaining pages get that angle     */
+/* applied directly (a cheap magick -rotate, or nothing when 0°).      */
+/* Safety net: pages whose extraction fails or comes back empty are    */
+/* re-OSD'd individually and re-extracted once.                        */
+/* ------------------------------------------------------------------ */
+
 // Separate limiter for CPU-heavy OSD/rotation work (4 of 8 cores)
 const rotationLimit = createLimiter(4);
 
-async function detectRotation(imagePath: string): Promise<number | null> {
+const ROTATION_SAMPLE_PAGES = 10;
+// Majority is trusted when >=3 detections agree at >=70%
+const MIN_DETECTIONS = 3;
+const MAJORITY_RATIO = 0.7;
+
+export interface RotationState {
+  tally: Map<number, number>;
+  /** undefined = not decided yet; null = no clear majority (per-page OSD); number = established angle */
+  established: number | null | undefined;
+  sampleReserved: number;
+  sampleCompleted: number;
+  decision: Promise<void>;
+  resolveDecision: () => void;
+  // instrumentation
+  osdRuns: number;
+  osdMs: number;
+  upscaleRetries: number;
+  skippedOsd: number;
+}
+
+export function createRotationState(): RotationState {
+  let resolveDecision!: () => void;
+  const decision = new Promise<void>((r) => (resolveDecision = r));
+  return {
+    tally: new Map(),
+    established: undefined,
+    sampleReserved: 0,
+    sampleCompleted: 0,
+    decision,
+    resolveDecision,
+    osdRuns: 0,
+    osdMs: 0,
+    upscaleRetries: 0,
+    skippedOsd: 0,
+  };
+}
+
+async function detectRotation(imagePath: string, state?: RotationState): Promise<number | null> {
+  const t0 = Date.now();
   try {
     const { stdout, stderr } = await execAsync(
       `tesseract "${imagePath}" - --psm 0`,
@@ -174,30 +227,43 @@ async function detectRotation(imagePath: string): Promise<number | null> {
     return match ? parseInt(match[1]) : null;
   } catch {
     return null; // e.g. "Too few characters" on sparse pages
+  } finally {
+    if (state) {
+      state.osdRuns++;
+      state.osdMs += Date.now() - t0;
+    }
   }
 }
 
 /**
- * Returns the applied rotation angle (0 if none), or null if detection failed.
+ * Full OSD pipeline on one page: detect (with 2x upscale fallback), rotate.
+ * Returns { angle, detected }: `detected` is true only for a real OSD reading
+ * (not the majority fallback), so the tally stays honest.
  */
-async function autoRotateImage(imagePath: string, fallbackAngle?: number): Promise<number | null> {
+async function fullOsdRotate(
+  imagePath: string,
+  state: RotationState,
+  fallbackAngle?: number
+): Promise<{ angle: number | null; detected: boolean }> {
   try {
-    let angle = await detectRotation(imagePath);
+    let angle = await detectRotation(imagePath, state);
+    let detected = angle !== null;
 
     // Fallback: OSD often fails on sparse/low-res pages ("Too few characters").
     // Retry on a 2x upscaled copy which gives tesseract more to work with.
     if (angle === null) {
+      state.upscaleRetries++;
       const upscaled = imagePath.replace(/\.(png|jpe?g)$/, "_osd.$1");
       try {
         await execAsync(`magick "${imagePath}" -resize 200% "${upscaled}"`);
-        angle = await detectRotation(upscaled);
+        angle = await detectRotation(upscaled, state);
+        detected = angle !== null;
       } finally {
         fs.rmSync(upscaled, { force: true });
       }
     }
 
-    // Last resort: use the document-level majority orientation if provided
-    // (scanned batches are usually rotated uniformly)
+    // Last resort: majority orientation of the document so far
     if (angle === null && fallbackAngle !== undefined) {
       angle = fallbackAngle;
       console.log(`Using document-level fallback rotation ${angle}° for ${path.basename(imagePath)}`);
@@ -208,12 +274,104 @@ async function autoRotateImage(imagePath: string, fallbackAngle?: number): Promi
       await execAsync(`magick "${imagePath}" -rotate ${angle} "${imagePath}"`);
       console.log(`Auto-rotated ${path.basename(imagePath)} by ${angle}°`);
     }
-    return angle;
+    return { angle, detected };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     console.warn(`Orientation detection skipped for ${path.basename(imagePath)}: ${msg.slice(0, 200)}`);
-    return null;
+    return { angle: null, detected: false };
   }
+}
+
+function getMajority(state: RotationState): { angle: number; ratio: number; total: number } | null {
+  let best: number | undefined;
+  let bestCount = 0;
+  let total = 0;
+  state.tally.forEach((count, angle) => {
+    total += count;
+    if (count > bestCount) {
+      bestCount = count;
+      best = angle;
+    }
+  });
+  if (best === undefined || total === 0) return null;
+  return { angle: best, ratio: bestCount / total, total };
+}
+
+function maybeDecide(state: RotationState) {
+  if (state.established !== undefined) return;
+  if (state.sampleCompleted < state.sampleReserved || state.sampleReserved < ROTATION_SAMPLE_PAGES) {
+    // Non-sample pages only exist once sampleReserved hits ROTATION_SAMPLE_PAGES,
+    // so nobody is waiting on `decision` before that point.
+    return;
+  }
+  const majority = getMajority(state);
+  if (majority && majority.total >= MIN_DETECTIONS && majority.ratio >= MAJORITY_RATIO) {
+    state.established = majority.angle;
+    console.log(
+      `Rotation majority established: ${majority.angle}° (${Math.round(majority.ratio * 100)}% of ${majority.total} detections) — skipping OSD on remaining pages`
+    );
+  } else {
+    state.established = null;
+    console.log(
+      `No clear rotation majority (${majority ? `${Math.round(majority.ratio * 100)}% of ${majority.total}` : "0 detections"}) — keeping per-page OSD`
+    );
+  }
+  state.resolveDecision();
+}
+
+/**
+ * Rotate one page according to the sample-first strategy.
+ * Returns true if OSD was skipped for this page (majority angle applied blindly).
+ */
+async function rotatePage(imagePath: string, state: RotationState): Promise<boolean> {
+  // Reserve a sample slot synchronously-ish: established===undefined and slots left
+  const isSample = state.established === undefined && state.sampleReserved < ROTATION_SAMPLE_PAGES
+    ? (state.sampleReserved++, true)
+    : false;
+
+  if (isSample) {
+    const majorityFallback = getMajority(state);
+    const { angle, detected } = await fullOsdRotate(
+      imagePath,
+      state,
+      majorityFallback && majorityFallback.total >= MIN_DETECTIONS ? majorityFallback.angle : undefined
+    );
+    if (detected && angle !== null) {
+      state.tally.set(angle, (state.tally.get(angle) || 0) + 1);
+    }
+    state.sampleCompleted++;
+    maybeDecide(state);
+    return false;
+  }
+
+  // Not a sample page: wait for the sampling decision
+  if (state.established === undefined) {
+    await state.decision;
+  }
+
+  if (state.established !== null && state.established !== undefined) {
+    state.skippedOsd++;
+    if (state.established % 360 !== 0) {
+      // Keep a pristine copy so the safety net can recover WITHOUT a lossy
+      // double re-encode (rotate back + rotate again) if the majority angle
+      // turns out to be wrong for this page.
+      fs.copyFileSync(imagePath, `${imagePath}.orig`);
+      await execAsync(`magick "${imagePath}" -rotate ${state.established} "${imagePath}"`);
+    }
+    return true;
+  }
+
+  // No majority: full per-page OSD as before
+  const majorityFallback = getMajority(state);
+  const { angle, detected } = await fullOsdRotate(
+    imagePath,
+    state,
+    majorityFallback && majorityFallback.total >= MIN_DETECTIONS ? majorityFallback.angle : undefined
+  );
+  if (detected && angle !== null) {
+    state.tally.set(angle, (state.tally.get(angle) || 0) + 1);
+  }
+  return false;
 }
 
 /**
@@ -276,7 +434,7 @@ Notes:
     });
 
     const text = response.text || "";
-    
+
     // Clean up the response - remove markdown code blocks if present
     let cleanedText = text
       .replace(/```json\s*/g, "")
@@ -287,25 +445,25 @@ Notes:
     try {
       const parsed = JSON.parse(cleanedText);
       return {
-        page_number: pageNumber,
         ...parsed,
+        page_number: pageNumber,
       };
     } catch (parseError) {
       // Try to repair truncated JSON
       let repairedText = cleanedText;
-      
+
       // Count open brackets and braces
       const openBraces = (repairedText.match(/\{/g) || []).length;
       const closeBraces = (repairedText.match(/\}/g) || []).length;
       const openBrackets = (repairedText.match(/\[/g) || []).length;
       const closeBrackets = (repairedText.match(/\]/g) || []).length;
-      
+
       // Check if we're in the middle of a string (odd number of unescaped quotes)
       const quoteMatches = repairedText.match(/(?<!\\)"/g) || [];
       if (quoteMatches.length % 2 !== 0) {
         repairedText += '"';
       }
-      
+
       // Close any open brackets/braces
       for (let i = 0; i < openBrackets - closeBrackets; i++) {
         repairedText += ']';
@@ -313,15 +471,15 @@ Notes:
       for (let i = 0; i < openBraces - closeBraces; i++) {
         repairedText += '}';
       }
-      
+
       // Remove trailing comma before closing brace/bracket
       repairedText = repairedText.replace(/,\s*([}\]])/g, '$1');
-      
+
       try {
         const parsed = JSON.parse(repairedText);
         return {
-          page_number: pageNumber,
           ...parsed,
+          page_number: pageNumber,
           _repaired: true,
         };
       } catch {
@@ -331,7 +489,7 @@ Notes:
           const match = cleanedText.match(regex);
           return match ? match[1] : null;
         };
-        
+
         return {
           page_number: pageNumber,
           num_client: extractField('num_client'),
@@ -347,6 +505,74 @@ Notes:
       error: `API error: ${errorMessage}`,
     };
   }
+}
+
+/** True when a result has no usable data (all requested fields null/empty). */
+function isEmptyResult(result: PageExtractionResult): boolean {
+  if (result.error) return true;
+  for (const [key, value] of Object.entries(result)) {
+    if (key === "page_number" || key === "_repaired" || key === "error") continue;
+    if (value !== null && value !== undefined && value !== "") return false;
+  }
+  return true;
+}
+
+/**
+ * Process a set of page images (already converted) against Gemini.
+ * `firstPageNumber` allows batches: images are numbered from that offset.
+ * Rotation state is shared across batches of the same job.
+ */
+export async function processImages(
+  imageFiles: string[],
+  firstPageNumber: number,
+  requestedFields: string,
+  rotation: RotationState,
+  onPageDone?: (result: PageExtractionResult) => void,
+  options: ExtractionOptions = {}
+): Promise<PageExtractionResult[]> {
+  // Start rotation for ALL pages immediately (bounded by rotationLimit) so
+  // it runs in parallel with earlier pages' AI calls. With the sample-first
+  // strategy only ~10 pages per job pay the OSD cost; the rest apply the
+  // established angle instantly.
+  const rotationPromises = imageFiles.map((imagePath) =>
+    rotationLimit(() => rotatePage(imagePath, rotation))
+  );
+
+  const extractionPromises = imageFiles.map((imagePath, index) => {
+    const pageNumber = firstPageNumber + index;
+
+    return geminiLimit(async () => {
+      // Make sure this page's rotation is done before sending to the AI
+      const osdSkipped = await rotationPromises[index];
+      let result = await extractFromPage(imagePath, pageNumber, requestedFields, options);
+
+      // Safety net: if OSD was skipped for this page and the extraction came
+      // back empty/failed, the majority angle may have been wrong for it.
+      // Re-run full OSD on this page and re-extract once.
+      if (osdSkipped && isEmptyResult(result)) {
+        console.warn(`Page ${pageNumber}: empty result after skipped OSD — re-running per-page OSD`);
+        // Restore the pristine pre-rotation copy if one exists (lossless undo)
+        const orig = `${imagePath}.orig`;
+        if (fs.existsSync(orig)) {
+          fs.copyFileSync(orig, imagePath);
+        }
+        await rotationLimit(() => fullOsdRotate(imagePath, rotation));
+        result = await extractFromPage(imagePath, pageNumber, requestedFields, options);
+      }
+
+      onPageDone?.(result);
+      return result;
+    });
+  });
+
+  const results = await Promise.all(extractionPromises);
+  results.sort((a, b) => a.page_number - b.page_number);
+
+  console.log(
+    `[rotation] osdRuns=${rotation.osdRuns} osdTime=${(rotation.osdMs / 1000).toFixed(1)}s upscaleRetries=${rotation.upscaleRetries} skippedOsd=${rotation.skippedOsd} established=${rotation.established} | rateLimitRetries(total)=${rateLimitRetries} geminiConcurrency=${GEMINI_CONCURRENCY}`
+  );
+
+  return results;
 }
 
 /**
@@ -366,7 +592,7 @@ export async function processPdf(
     // Get total page count first
     const totalPdfPages = await getPdfPageCount(pdfPath);
     const pagesToProcess = maxPages && maxPages > 0 ? Math.min(maxPages, totalPdfPages) : totalPdfPages;
-    
+
     console.log(`PDF has ${totalPdfPages} pages, will process ${pagesToProcess} pages`);
 
     // Step 1: Convert PDF to images
@@ -392,64 +618,26 @@ export async function processPdf(
       message: `Found ${totalPages} pages. Processing in parallel...`,
     });
 
-    // Step 2: Process pages in parallel with concurrency limit
+    // Step 2: Process pages in parallel
     let completedPages = 0;
+    const rotation = createRotationState();
 
-    // Rolling tally of detected orientations for document-level fallback:
-    // scanned batches are usually rotated uniformly, so when detection fails
-    // on a sparse page we reuse the majority angle detected so far.
-    const rotationTally = new Map<number, number>();
-    const getMajorityRotation = (): number | undefined => {
-      let best: number | undefined;
-      let bestCount = 0;
-      let total = 0;
-      rotationTally.forEach((count, angle) => {
-        total += count;
-        if (count > bestCount) {
-          bestCount = count;
-          best = angle;
-        }
-      });
-      // Only trust the majority once we have a few samples
-      return total >= 3 ? best : undefined;
-    };
-
-    // Start rotation for ALL pages immediately (bounded by rotationLimit) so
-    // it runs in parallel with earlier pages' AI calls instead of blocking
-    // a Gemini slot while CPU work happens.
-    const rotationPromises = imageFiles.map((imagePath) =>
-      rotationLimit(async () => {
-        const angle = await autoRotateImage(imagePath, getMajorityRotation());
-        if (angle !== null) {
-          rotationTally.set(angle, (rotationTally.get(angle) || 0) + 1);
-        }
-      })
-    );
-
-    const extractionPromises = imageFiles.map((imagePath, index) => {
-      const pageNumber = index + 1;
-      
-      return geminiLimit(async () => {
-        // Make sure this page's rotation is done before sending to the AI
-        await rotationPromises[index];
-        const result = await extractFromPage(imagePath, pageNumber, requestedFields, options);
+    const results = await processImages(
+      imageFiles,
+      1,
+      requestedFields,
+      rotation,
+      () => {
         completedPages++;
-        
         onProgress?.({
           currentPage: completedPages,
           totalPages,
           status: "extracting",
           message: `Extracted ${completedPages} of ${totalPages} pages...`,
         });
-        
-        return result;
-      });
-    });
-
-    const results = await Promise.all(extractionPromises);
-    
-    // Sort results by page number
-    results.sort((a, b) => a.page_number - b.page_number);
+      },
+      options
+    );
 
     onProgress?.({
       currentPage: totalPages,

@@ -24,7 +24,7 @@ export interface ExtractionResult {
 export interface ProcessingProgress {
   currentPage: number;
   totalPages: number;
-  status: 'converting' | 'analyzing' | 'extracting' | 'complete' | 'error';
+  status: 'uploading' | 'converting' | 'analyzing' | 'extracting' | 'complete' | 'error';
   message: string;
 }
 

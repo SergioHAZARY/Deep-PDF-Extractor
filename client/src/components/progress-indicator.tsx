@@ -1,5 +1,5 @@
 import { Progress } from "@/components/ui/progress";
-import { FileText, Scan, Database, CheckCircle, AlertCircle, Loader2 } from "lucide-react";
+import { FileText, Scan, Database, CheckCircle, AlertCircle, Loader2, UploadCloud } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { ProcessingProgress } from "@shared/schema";
 
@@ -8,6 +8,11 @@ interface ProgressIndicatorProps {
 }
 
 const statusConfig = {
+  uploading: {
+    icon: UploadCloud,
+    label: "Envoi du fichier",
+    color: "text-sky-500",
+  },
   converting: {
     icon: FileText,
     label: "Converting PDF",
@@ -57,7 +62,7 @@ export function ProgressIndicator({ progress }: ProgressIndicatorProps) {
             <p className="text-sm text-muted-foreground">{progress.message}</p>
           </div>
         </div>
-        {progress.totalPages > 0 && progress.status !== "complete" && (
+        {progress.totalPages > 0 && progress.status !== "complete" && progress.status !== "uploading" && (
           <span className="text-sm font-medium text-muted-foreground" data-testid="text-page-progress">
             Page {progress.currentPage} of {progress.totalPages}
           </span>
@@ -70,6 +75,12 @@ export function ProgressIndicator({ progress }: ProgressIndicatorProps) {
 
       {/* Step indicators */}
       <div className="flex items-center justify-between text-xs">
+        <StepIndicator
+          label="Envoi"
+          active={progress.status === "uploading"}
+          complete={["converting", "analyzing", "extracting", "complete"].includes(progress.status)}
+        />
+        <div className="flex-1 border-t border-dashed border-muted-foreground/30 mx-2" />
         <StepIndicator
           label="Convert"
           active={progress.status === "converting"}

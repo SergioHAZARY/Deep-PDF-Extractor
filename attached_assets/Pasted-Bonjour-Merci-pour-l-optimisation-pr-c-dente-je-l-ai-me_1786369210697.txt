@@ -1,0 +1,157 @@
+Bonjour. Merci pour l'optimisation précédente : je l'ai mesurée sur l'app
+publiée, elle tient. La conversion n'est plus un goulot d'étranglement et le
+pipeline coule. Le protocole de mesure que tu as mis en place est le bon,
+garde-le.
+
+Mais en chronométrant, j'ai trouvé deux choses que ton rapport ne montrait pas.
+**Le cas qui compte pour moi est « All pages »** : mes lots font 100 à 200 pages,
+c'est là que mon client attend.
+
+## Ma mesure, sur l'app publiée
+
+PDF de 29,1 Mo, 20 pages demandées :
+
+```
+téléversement (29,1 Mo)     24,7 s     <-- rien ne se passe à l'écran
+conversion des 20 pages      2,2 s
+1re page extraite           12,0 s
+20 pages terminées          50,5 s     (2,53 s/page)
+-----------------------------------
+total ressenti              75,2 s
+```
+
+## Découverte 1 — la rotation plafonne tout le pipeline
+
+La 1re page sort à 12,0 s alors que les analyses démarrent à 2,2 s : environ
+**10 secondes de latence par page**. Avec 8 analyses simultanées, 20 pages
+devraient prendre `ceil(20/8) x 10 = 30 s`. J'ai mesuré **48,3 s** d'extraction.
+
+Le parallélisme effectif est donc d'environ **4**, pas 8 — exactement la valeur
+de `rotationLimit`. Chaque extraction fait `await rotationPromises[index]`, et
+les rotations passent 4 par 4. **Monter `geminiLimit` à 8 ne sert à rien tant que
+la rotation reste à 4.**
+
+Ce que je te demande :
+
+1. **Chronomètre la rotation**, page par page : durée de `detectRotation`, et
+   combien de fois la reprise sur copie agrandie (`-resize 200%`) se déclenche.
+   Je soupçonne que c'est elle qui coûte le plus cher.
+
+2. **Ne fais pas tourner l'OSD sur toutes les pages.** Tu notes toi-même dans le
+   code que les lots scannés sont orientés uniformément, et tu tiens déjà un
+   `rotationTally` avec `getMajorityRotation()` — mais tu ne t'en sers qu'en
+   solution de repli. Inverse la logique : **détecte l'orientation sur les N
+   premières pages (par exemple 10), et si une majorité nette se dégage, applique
+   cet angle aux suivantes sans relancer l'OSD.** Sur un lot de 200 pages
+   uniformes, cela supprime 190 détections.
+
+   Garde un filet : si une page échoue à l'extraction ou revient vide, relance
+   l'OSD sur cette page-là.
+
+3. **Puis remonte les deux limiteurs** et trouve le vrai plafond. Une fois la
+   rotation sortie du chemin critique, la seule limite doit être l'API. Dis-moi
+   à quelle concurrence les erreurs de débit cessent d'être absorbées.
+
+## Découverte 2 — un tiers du temps est du téléversement
+
+Pendant 24,7 secondes, l'interface affiche « Converting PDF — Preparing PDF for
+analysis… » avec une barre qui ne bouge pas. C'est faux : le serveur n'a encore
+rien reçu, il ne convertit rien. Mon client ne se plaint pas de l'IA, il se
+plaint d'attendre devant une barre morte.
+
+Et ce temps est le même que je demande 20 pages ou toutes.
+
+### 2a. Une vraie barre de téléversement
+
+L'envoi passe par `fetch`, qui n'expose pas la progression. Utilise
+`XMLHttpRequest` et son événement `upload.onprogress` pour afficher les octets
+réellement envoyés.
+
+**Nomme correctement l'étape** : tant que le fichier monte, l'écran doit dire
+« Envoi du fichier — 12,4 Mo sur 29,1 », pas « Converting PDF ». Ajoute l'étape à
+l'indicateur : **Envoi -> Convert -> Analyze -> Extract**.
+
+### 2b. Recouvrir l'envoi et le traitement — le point clé pour « All pages »
+
+Aujourd'hui tout est séquentiel : on envoie 29 Mo, **puis** on traite. Ces deux
+temps s'additionnent alors qu'ils pourraient se recouvrir.
+
+Découpe le PDF **dans le navigateur** en lots de pages (par exemple 20), et
+envoie-les l'un après l'autre. Le serveur commence à convertir et à analyser le
+premier lot **pendant que le deuxième monte**. Les résultats s'ajoutent au même
+job, dans l'ordre des pages.
+
+Le total ne serait plus `envoi + traitement` mais à peu près `max(envoi,
+traitement)` — et surtout, l'utilisateur verrait les premières lignes arriver au
+bout de quelques secondes au lieu de fixer une barre morte pendant 25 s.
+
+Quand un nombre de pages est demandé plutôt que « All pages », n'envoie que ces
+pages-là : sur mon cas, quelques Mo au lieu de 29.
+
+**Impératif : `pdf-lib` avec `PDFDocument.load` puis `copyPages` copie les pages
+telles quelles, sans les réencoder.** La qualité des images scannées doit rester
+strictement identique — c'est elle que lit le modèle. Si le découpage échoue pour
+une raison quelconque, retombe silencieusement sur l'envoi du PDF complet :
+l'extraction ne doit jamais être bloquée par cette optimisation.
+
+## Découverte 3 — je demande des champs qui ne me servent pas
+
+Ma liste de champs en contient une trentaine, dont `company_address`,
+`valid_until`, `date_anniversaire`, `portable`, `bank_services`, `branch_phone`.
+Ma chaîne en aval n'en utilise qu'une quinzaine. Chaque champ inutile est du
+texte que le modèle doit produire, donc du temps.
+
+Dis-moi combien de secondes par page je gagnerais avec la liste réduite à ce que
+j'utilise réellement :
+
+```
+page_number, num_client, nom_client, address, order_number, products,
+total_price, type, bank_name, check_number, amount, somme_en_toutes_lettres,
+montant_chiffres, montant_verifie, montant_concordance
+```
+
+Question ouverte : `products` est un tableau JSON qui peut être long. Il ne me
+sert qu'à reconnaître une page de bon de commande. Y a-t-il un moyen de garder
+cette reconnaissance sans faire produire tout le tableau ? Si oui, mesure le gain
+— mais **ne le change pas sans me montrer que la reconnaissance des pages reste
+identique.**
+
+## Ce que je veux dans ta réponse
+
+Le tableau de temps sur le même PDF de référence, avant et après, en séparant :
+
+| | 20 pages | toutes les pages (100+) |
+|---|---|---|
+| envoi | | |
+| conversion | | |
+| 1re page extraite | | |
+| total | | |
+| parallélisme effectif mesuré | | |
+
+Et pour chaque changement : le gain en secondes **et** l'effet sur les trois
+champs de montant.
+
+## La règle qui ne change pas
+
+Le protocole d'acceptation du tour précédent s'applique. Après ces changements,
+réextrais le PDF de référence avec `scripts/benchmark-extraction.ts` et
+montre-moi que **`somme_en_toutes_lettres`, `montant_chiffres` et
+`montant_concordance` sont à zéro différence** par rapport à la référence.
+
+Deux de ces changements touchent à ce que le modèle voit : le découpage côté
+navigateur touche au fichier, et sauter l'OSD touche à l'orientation. Ce sont
+exactement les changements qui dégradent une lecture sans qu'on s'en aperçoive.
+Je veux la preuve, pas l'intention.
+
+Ne republie pas tant que cette ligne n'est pas à zéro.
+
+## Ce qu'il ne faut PAS faire
+
+- Ne touche pas au budget de réflexion : il est bien rétabli, et ta propre mesure
+  a prouvé qu'il est nécessaire.
+- Ne baisse pas la qualité JPEG et ne réduis pas la DPI pour gagner du poids à
+  l'envoi. Le poids se règle en envoyant **moins de pages**, pas des pages
+  **moins lisibles**.
+- Ne compresse pas les images côté navigateur.
+- Ne supprime pas la rotation : supprime seulement les détections **redondantes**
+  sur un lot dont l'orientation est déjà établie.
