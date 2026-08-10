@@ -39,13 +39,92 @@ function createLimiter(concurrency: number) {
   };
 }
 
-// Concurrency limit for parallel Gemini API calls.
-// Rotation is no longer on the critical path (sample-first strategy below),
-// so this is the real throughput ceiling. Benchmarked: see GEMINI_CONCURRENCY.
-// Benchmarked on the 30-page reference: 8→30s, 12→24s, 16→18s (0 rate-limit
-// retries), 20→41 retries/25s, 24→120 retries/82s. 16 is the ceiling.
-const GEMINI_CONCURRENCY = Number(process.env.GEMINI_CONCURRENCY || "16");
-const geminiLimit = createLimiter(GEMINI_CONCURRENCY);
+// Dynamic concurrency limiter: the limit can be raised/lowered while running.
+function createDynamicLimiter(initial: number) {
+  let limit = initial;
+  let active = 0;
+  const queue: (() => void)[] = [];
+  const drain = () => {
+    while (active < limit && queue.length > 0) queue.shift()!();
+  };
+  const run = <T>(fn: () => Promise<T>): Promise<T> =>
+    new Promise((resolve, reject) => {
+      const exec = async () => {
+        active++;
+        try {
+          resolve(await fn());
+        } catch (e) {
+          reject(e);
+        } finally {
+          active--;
+          drain();
+        }
+      };
+      if (active < limit) exec();
+      else queue.push(exec);
+    });
+  return {
+    run,
+    getLimit: () => limit,
+    setLimit: (n: number) => {
+      limit = n;
+      drain();
+    },
+  };
+}
+
+// Concurrency for parallel Gemini API calls.
+// The quota is per-minute (requests+tokens), so NO fixed value is right at
+// every batch size: 16 is optimal on 30 pages (0 retries) but on 100 pages
+// even 4 concurrent calls trigger rate limiting (measured: c4=27 retries,
+// c8=67, c12=95, c16=140). We therefore adapt (AIMD, like TCP): start at
+// GEMINI_CONCURRENCY_START, +1 after every 10 clean successes, multiplicative
+// decrease (x0.6) on each rate-limit event, bounded to [MIN, MAX].
+// Setting GEMINI_CONCURRENCY pins a fixed value (used by benchmarks).
+function envInt(name: string, fallback: number | null, min: number, max: number): number | null {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const n = Math.floor(Number(raw));
+  if (!Number.isFinite(n) || n < min || n > max) {
+    console.warn(`Ignoring invalid ${name}="${raw}" (expected integer in ${min}..${max})`);
+    return fallback;
+  }
+  return n;
+}
+const FIXED_CONCURRENCY = envInt("GEMINI_CONCURRENCY", null, 1, 64);
+const ADAPT_MIN = 3;
+const ADAPT_MAX = envInt("GEMINI_CONCURRENCY_MAX", 16, ADAPT_MIN, 64)!;
+const ADAPT_START = Math.min(ADAPT_MAX, envInt("GEMINI_CONCURRENCY_START", 8, ADAPT_MIN, 64)!);
+const SUCCESSES_PER_INCREASE = 10;
+const DECREASE_COOLDOWN_MS = 3000;
+
+const dynamicLimiter = createDynamicLimiter(FIXED_CONCURRENCY ?? ADAPT_START);
+const geminiLimit = dynamicLimiter.run;
+
+let cleanSuccesses = 0;
+let lastDecreaseAt = 0;
+
+function adaptOnSuccess() {
+  if (FIXED_CONCURRENCY !== null) return;
+  cleanSuccesses++;
+  if (cleanSuccesses >= SUCCESSES_PER_INCREASE && dynamicLimiter.getLimit() < ADAPT_MAX) {
+    cleanSuccesses = 0;
+    dynamicLimiter.setLimit(dynamicLimiter.getLimit() + 1);
+  }
+}
+
+function adaptOnRateLimit() {
+  if (FIXED_CONCURRENCY !== null) return;
+  cleanSuccesses = 0;
+  const now = Date.now();
+  if (now - lastDecreaseAt < DECREASE_COOLDOWN_MS) return;
+  lastDecreaseAt = now;
+  const next = Math.max(ADAPT_MIN, Math.floor(dynamicLimiter.getLimit() * 0.6));
+  if (next < dynamicLimiter.getLimit()) {
+    console.log(`[adaptive] rate limit hit — concurrency ${dynamicLimiter.getLimit()} → ${next}`);
+    dynamicLimiter.setLimit(next);
+  }
+}
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -60,6 +139,16 @@ function isRateLimitError(error: unknown): boolean {
 
 // Counters for observability (reported per process run in logs)
 let rateLimitRetries = 0;
+let rateLimitWaitMs = 0;
+export function getRateLimitRetries() {
+  return rateLimitRetries;
+}
+export function getRateLimitWaitMs() {
+  return rateLimitWaitMs;
+}
+// Hooks invoked by generateWithRetry (wired to the adaptive limiter above)
+const onRateLimit: (() => void) | undefined = adaptOnRateLimit;
+const onApiSuccess: (() => void) | undefined = adaptOnSuccess;
 
 /**
  * Call Gemini with automatic retry + exponential backoff on rate-limit errors
@@ -71,16 +160,25 @@ async function generateWithRetry(
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      return await ai.models.generateContent(request);
+      const res = await ai.models.generateContent(request);
+      if (attempt === 0) onApiSuccess?.();
+      return res;
     } catch (error) {
       lastError = error;
-      if (!isRateLimitError(error) || attempt === maxRetries) {
+      if (!isRateLimitError(error)) {
         throw error;
       }
+      // Every 429 counts and feeds the adaptive limiter — including the final
+      // attempt, which would otherwise silently skip accounting before throwing.
       rateLimitRetries++;
+      onRateLimit?.();
+      if (attempt === maxRetries) {
+        throw error;
+      }
       // Exponential backoff with jitter: ~2s, 4s, 8s, 16s, 32s
       const delay = Math.min(2000 * 2 ** attempt, 32000) + Math.random() * 1000;
       console.warn(`Rate limited, retrying in ${Math.round(delay / 1000)}s (attempt ${attempt + 1}/${maxRetries})...`);
+      rateLimitWaitMs += delay;
       await sleep(delay);
     }
   }
@@ -538,13 +636,31 @@ export async function processImages(
     rotationLimit(() => rotatePage(imagePath, rotation))
   );
 
+  // Instrumentation: decompose the "silence" between conversion and first page
+  const t0 = Date.now();
+  const retries0 = rateLimitRetries;
+  const retryWait0 = rateLimitWaitMs;
+  let firstPageMs: number | null = null;
+  let rotWaitMsTotal = 0;
+  let apiMsTotal = 0;
+  let queueWaitMsTotal = 0;
+
   const extractionPromises = imageFiles.map((imagePath, index) => {
     const pageNumber = firstPageNumber + index;
+    const tQueued = Date.now();
 
     return geminiLimit(async () => {
+      queueWaitMsTotal += Date.now() - tQueued;
       // Make sure this page's rotation is done before sending to the AI
+      const tRot = Date.now();
       const osdSkipped = await rotationPromises[index];
+      rotWaitMsTotal += Date.now() - tRot;
+      // API time excludes retry backoff sleeps (tracked separately via the
+      // process-wide rateLimitWaitMs delta around each call).
+      let tApi = Date.now();
+      let wait0 = rateLimitWaitMs;
       let result = await extractFromPage(imagePath, pageNumber, requestedFields, options);
+      apiMsTotal += Date.now() - tApi - (rateLimitWaitMs - wait0);
 
       // Safety net: if OSD was skipped for this page and the extraction came
       // back empty/failed, the majority angle may have been wrong for it.
@@ -557,9 +673,16 @@ export async function processImages(
           fs.copyFileSync(orig, imagePath);
         }
         await rotationLimit(() => fullOsdRotate(imagePath, rotation));
+        tApi = Date.now();
+        wait0 = rateLimitWaitMs;
         result = await extractFromPage(imagePath, pageNumber, requestedFields, options);
+        apiMsTotal += Date.now() - tApi - (rateLimitWaitMs - wait0);
       }
 
+      if (firstPageMs === null) {
+        firstPageMs = Date.now() - t0;
+        console.log(`[timing] first page extracted at ${(firstPageMs / 1000).toFixed(1)}s (page ${pageNumber})`);
+      }
       onPageDone?.(result);
       return result;
     });
@@ -568,8 +691,12 @@ export async function processImages(
   const results = await Promise.all(extractionPromises);
   results.sort((a, b) => a.page_number - b.page_number);
 
+  const n = imageFiles.length || 1;
   console.log(
-    `[rotation] osdRuns=${rotation.osdRuns} osdTime=${(rotation.osdMs / 1000).toFixed(1)}s upscaleRetries=${rotation.upscaleRetries} skippedOsd=${rotation.skippedOsd} established=${rotation.established} | rateLimitRetries(total)=${rateLimitRetries} geminiConcurrency=${GEMINI_CONCURRENCY}`
+    `[rotation] osdRuns=${rotation.osdRuns} osdTime=${(rotation.osdMs / 1000).toFixed(1)}s upscaleRetries=${rotation.upscaleRetries} skippedOsd=${rotation.skippedOsd} established=${rotation.established}`
+  );
+  console.log(
+    `[timing] pages=${n} total=${((Date.now() - t0) / 1000).toFixed(1)}s firstPage=${firstPageMs !== null ? ((firstPageMs as number) / 1000).toFixed(1) : "?"}s | per-page avg: queueWait=${(queueWaitMsTotal / n / 1000).toFixed(1)}s rotationWait=${(rotWaitMsTotal / n / 1000).toFixed(1)}s api=${(apiMsTotal / n / 1000).toFixed(1)}s | rateLimitRetries(process-wide delta)=${rateLimitRetries - retries0} retryWait(process-wide delta)=${((rateLimitWaitMs - retryWait0) / 1000).toFixed(1)}s concurrency=${FIXED_CONCURRENCY !== null ? `fixed:${FIXED_CONCURRENCY}` : `adaptive:${dynamicLimiter.getLimit()}(end)`}`
   );
 
   return results;

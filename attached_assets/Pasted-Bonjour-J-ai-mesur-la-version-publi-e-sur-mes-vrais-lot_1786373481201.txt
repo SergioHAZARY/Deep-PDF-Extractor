@@ -1,0 +1,111 @@
+Bonjour. J'ai mesuré la version publiée sur mes vrais lots, et le résultat ne
+correspond pas à ce qui est annoncé. Ton travail de mesure est sérieux — le
+problème est qu'il a été fait à une échelle où le goulot d'étranglement n'existe
+pas encore.
+
+## Mes mesures — PDF réel de 100 pages, sur l'app publiée
+
+Deux exécutions, à quelques minutes d'intervalle :
+
+| | 1re mesure | 2e mesure |
+|---|---|---|
+| conversion des 100 pages | 11,1 s | 12,0 s |
+| **1re page extraite** | **5 min 20** | **1 min 46** |
+| **total** | **8 min 41** | **5 min 10** |
+| par page | 5,21 s | 3,10 s |
+
+Tu annonces 1 min 30 à 2 min pour 100 pages. J'en mesure 5 à 9.
+
+Le chiffre le plus parlant n'est pas le total, c'est la **première page**. Sur un
+lot de 20 pages, elle sortait en 12 secondes. Sur 100 pages, il faut entre 1 min 46
+et 5 min 20 — alors que la conversion, elle, est finie au bout de 12 secondes.
+
+Entre les deux, il ne se passe rien de visible. Et la progression qui suit avance
+par à-coups : des pauses de 18 s, puis de 30 s, au milieu du traitement.
+
+**Mon hypothèse : la concurrence de 16 sature le quota d'API sur 100 pages.** Tu
+l'as établie sur 30 pages, où le débit total demandé est trois fois moindre. À
+20 analyses simultanées tu voyais déjà 41 réessais sur 30 pages ; sur 100 pages,
+16 en produit peut-être autant. Les réessais et leur attente exponentielle
+mangeraient alors tout le gain — ce qui expliquerait à la fois les pauses et
+l'écart de 3 à 5 minutes entre mes deux exécutions.
+
+## Ce que je te demande
+
+### 1. Refais le banc d'essai à 100 pages
+
+Ton PDF de référence fait 30 pages. Le comportement change à 100. Prends un
+document de 100 pages au minimum et refais le balayage de concurrence :
+
+| analyses simultanées | 1re page | total | nombre de réessais | pages perdues |
+|---|---|---|---|---|
+| 4 | | | | |
+| 8 | | | | |
+| 12 | | | | |
+| 16 | | | | |
+
+Je veux la colonne **« nombre de réessais »** explicitement. C'est elle qui
+tranchera mon hypothèse, et tu es le seul à pouvoir la lire.
+
+### 2. Compte la première page comme une métrique de premier rang
+
+C'est ce que vit l'utilisateur. Un traitement de 5 minutes dont la première ligne
+s'affiche au bout de 10 secondes est ressenti comme rapide ; le même traitement
+qui ne montre rien pendant 2 minutes est ressenti comme bloqué.
+
+Mets-la dans tes journaux et dans tes rapports, à côté du total.
+
+### 3. Adapte la concurrence au lieu de la fixer
+
+Une valeur fixe ne peut pas être bonne à 20 pages et à 200. Démarre bas,
+augmente tant qu'aucun réessai n'apparaît, et redescends dès qu'un seuil de
+réessais est franchi. Le but n'est pas d'atteindre 16 : c'est de ne jamais
+déclencher la file d'attente exponentielle.
+
+Si tu juges cela trop instable, dis-le et propose une valeur fixe **mesurée à
+100 pages** — mais alors montre-moi le tableau ci-dessus.
+
+### 4. Journalise ce qui se passe pendant le silence
+
+Entre la fin de la conversion et la première page, il s'écoule jusqu'à 5 minutes
+sans aucun retour. Instrumente cet intervalle : combien de temps en rotation,
+combien en attente de l'API, combien en réessais. Aujourd'hui je ne peux que le
+supposer de l'extérieur.
+
+## Un point de format, découvert en analysant tes sorties
+
+Le champ `amount` revient dans des formes différentes selon les pages :
+`44.88` sur certaines, **`38€ 88c`** sur d'autres, `67€ 87` ailleurs. Le signe
+euro y sert de séparateur décimal, comme sur un vrai chèque.
+
+**Ce n'est pas un défaut de ta part** — c'est une transcription fidèle, et c'est
+mon lecteur qui la coupait mal. Je l'ai corrigé de mon côté : chez moi,
+« 38€ 88c » valait 3888, ce qui a failli produire une correction de 3 888 € sur
+un chèque de 38,88 €.
+
+Mais puisque ces valeurs pilotent de l'argent, je veux une garantie :
+
+- **`montant_chiffres` et `amount` restent la transcription littérale** — ne les
+  normalise pas, c'est la pièce à conviction, et c'est bien ainsi.
+- **`montant_verifie` doit toujours être un nombre JSON simple**, avec un point
+  décimal et rien d'autre : `38.88`. Jamais `"38€ 88c"`, jamais `3888`, jamais
+  une chaîne. C'est le champ sur lequel je peux m'appuyer sans interprétation.
+
+Vérifie sur ton lot de référence que `montant_verifie` respecte cette forme sur
+100 % des pages de chèque, et dis-moi le taux.
+
+## Ce que je veux dans ta réponse
+
+- Le tableau de concurrence à 100 pages, avec la colonne des réessais.
+- La décomposition du silence entre la conversion et la première page.
+- Le taux de conformité de `montant_verifie` au format numérique.
+- Ta recommandation de réglage, et si elle diffère de 16, pourquoi.
+
+## La règle qui ne change pas
+
+Le protocole d'acceptation tient toujours. Après tout changement, réextrais la
+référence et montre-moi que **`somme_en_toutes_lettres`, `montant_chiffres` et
+`montant_concordance` sont à zéro différence**.
+
+Et ne touche toujours pas au budget de réflexion, ni à la DPI, ni à la qualité
+JPEG : ta propre mesure a établi ce qu'ils coûtent.

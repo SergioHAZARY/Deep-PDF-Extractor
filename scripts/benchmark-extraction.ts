@@ -6,11 +6,11 @@
  * Usage: tsx scripts/benchmark-extraction.ts [variant...]
  *   variants: baseline baseline2 nothink think512
  */
-import { processPdf, type PageExtractionResult } from "../server/pdf-processor";
+import { processPdf, getRateLimitRetries, getRateLimitWaitMs, type PageExtractionResult } from "../server/pdf-processor";
 import * as fs from "fs";
 
 const PDF = "attached_assets/05112025FR_FID_50CH5_compressed_1768291910080.pdf";
-const PAGES = 30;
+const PAGES = Number(process.env.BENCH_PAGES || "30");
 const FIELDS =
   "num_client, nom_client, check_number, somme_en_toutes_lettres, montant_chiffres, montant_verifie, montant_concordance";
 const OUT_DIR = "/tmp/bench-results";
@@ -39,13 +39,34 @@ const VARIANTS: Record<string, { thinkingBudget?: number; fields?: string }> = {
 };
 
 async function run(name: string) {
-  const opts = VARIANTS[name];
+  const opts = VARIANTS[name] ?? {};
   const t0 = Date.now();
-  const pages = await processPdf(PDF, opts.fields ?? FIELDS, undefined, PAGES, opts);
+  const retries0 = getRateLimitRetries();
+  const retryWait0 = getRateLimitWaitMs();
+  let firstPageSecs: number | null = null;
+  const pages = await processPdf(
+    PDF,
+    opts.fields ?? FIELDS,
+    (p) => {
+      if (p.status === "extracting" && firstPageSecs === null) {
+        firstPageSecs = (Date.now() - t0) / 1000;
+      }
+    },
+    PAGES,
+    opts
+  );
   const secs = (Date.now() - t0) / 1000;
+  const retries = getRateLimitRetries() - retries0;
+  const retryWaitSecs = (getRateLimitWaitMs() - retryWait0) / 1000;
+  const errors = pages.filter((p) => p.error).length;
   fs.mkdirSync(OUT_DIR, { recursive: true });
-  fs.writeFileSync(`${OUT_DIR}/${name}.json`, JSON.stringify({ secs, pages }, null, 2));
-  console.log(`[${name}] done in ${secs.toFixed(1)}s, ${pages.length} pages`);
+  fs.writeFileSync(
+    `${OUT_DIR}/${name}.json`,
+    JSON.stringify({ secs, firstPageSecs, retries, retryWaitSecs, errors, concurrency: process.env.GEMINI_CONCURRENCY, pages }, null, 2)
+  );
+  console.log(
+    `[${name}] total=${secs.toFixed(1)}s firstPage=${firstPageSecs !== null ? (firstPageSecs as number).toFixed(1) : "?"}s retries=${retries} retryWait=${retryWaitSecs.toFixed(1)}s errors=${errors} pages=${pages.length}`
+  );
 }
 
 function norm(v: unknown): string {
