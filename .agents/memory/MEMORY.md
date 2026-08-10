@@ -1,1 +1,2 @@
 - [Prod bundling & deploy limits](prod-deploy-lessons.md) — ESM-only npm packages break the CJS server bundle; deployed HTTP requests time out ~5 min; declare all CLI tools (tesseract, imagemagick, poppler) as Nix deps.
+- [Extraction quality vs speed](extraction-quality.md) — never disable Gemini thinking for handwritten cheques (measured regression); safe levers: JPEG q85, temp 0, JSON mime; benchmark script protocol.

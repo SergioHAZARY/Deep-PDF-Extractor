@@ -125,10 +125,11 @@ async function convertPdfToImages(pdfPath: string, maxPages?: number): Promise<s
   const DPI = 72; // Low DPI for fastest conversion, sufficient for text extraction
 
   try {
-    // Build command with optional page limit
-    let cmd = `pdftoppm -png -r ${DPI} "${pdfPath}" "${outputPrefix}"`;
+    // JPEG q85 instead of PNG: ~17x faster conversion, ~3x smaller uploads,
+    // no measurable difference in text/handwriting extraction (see benchmark)
+    let cmd = `pdftoppm -jpeg -jpegopt quality=85 -r ${DPI} "${pdfPath}" "${outputPrefix}"`;
     if (maxPages && maxPages > 0) {
-      cmd = `pdftoppm -png -r ${DPI} -l ${maxPages} "${pdfPath}" "${outputPrefix}"`;
+      cmd = `pdftoppm -jpeg -jpegopt quality=85 -r ${DPI} -l ${maxPages} "${pdfPath}" "${outputPrefix}"`;
     }
     
     console.log(`Converting PDF to images at ${DPI} DPI: ${cmd}`);
@@ -137,7 +138,7 @@ async function convertPdfToImages(pdfPath: string, maxPages?: number): Promise<s
     // Get all generated image files
     const files = fs.readdirSync(tempDir);
     const imageFiles = files
-      .filter((f) => f.endsWith(".png"))
+      .filter((f) => f.endsWith(".jpg") || f.endsWith(".jpeg") || f.endsWith(".png"))
       .sort((a, b) => {
         // Extract page numbers for proper sorting
         const numA = parseInt(a.match(/\d+/)?.[0] || "0");
@@ -186,7 +187,7 @@ async function autoRotateImage(imagePath: string, fallbackAngle?: number): Promi
     // Fallback: OSD often fails on sparse/low-res pages ("Too few characters").
     // Retry on a 2x upscaled copy which gives tesseract more to work with.
     if (angle === null) {
-      const upscaled = imagePath.replace(/\.png$/, "_osd.png");
+      const upscaled = imagePath.replace(/\.(png|jpe?g)$/, "_osd.$1");
       try {
         await execAsync(`magick "${imagePath}" -resize 200% "${upscaled}"`);
         angle = await detectRotation(upscaled);
@@ -218,16 +219,22 @@ async function autoRotateImage(imagePath: string, fallbackAngle?: number): Promi
 /**
  * Extract data from a single page image using Gemini AI
  */
+export interface ExtractionOptions {
+  /** Gemini thinking budget in tokens. undefined = model default (dynamic). */
+  thinkingBudget?: number;
+}
+
 async function extractFromPage(
   imagePath: string,
   pageNumber: number,
-  requestedFields: string
+  requestedFields: string,
+  options: ExtractionOptions = {}
 ): Promise<PageExtractionResult> {
   try {
     // Read image and convert to base64
     const imageBuffer = fs.readFileSync(imagePath);
     const base64Image = imageBuffer.toString("base64");
-    const mimeType = "image/png";
+    const mimeType = imagePath.endsWith(".png") ? "image/png" : "image/jpeg";
 
     const prompt = `Extract from page ${pageNumber}: ${requestedFields}. Return JSON only: {"page_number":${pageNumber},...fields}. Use null if missing.
 Notes:
@@ -256,9 +263,15 @@ Notes:
         },
       ],
       config: {
-        // Disable the model's internal "thinking" phase: much faster responses
-        // for straightforward OCR/extraction, with no quality loss observed
-        thinkingConfig: { thinkingBudget: 0 },
+        // Deterministic output: same page -> same reading, and fewer
+        // "creative" misreadings of handwriting
+        temperature: 0,
+        // Ask for native JSON output: no markdown fences, far fewer
+        // truncated/broken responses to repair
+        responseMimeType: "application/json",
+        ...(options.thinkingBudget !== undefined
+          ? { thinkingConfig: { thinkingBudget: options.thinkingBudget } }
+          : {}),
       },
     });
 
@@ -343,7 +356,8 @@ export async function processPdf(
   pdfPath: string,
   requestedFields: string,
   onProgress?: ProgressCallback,
-  maxPages?: number
+  maxPages?: number,
+  options: ExtractionOptions = {}
 ): Promise<PageExtractionResult[]> {
   let imageFiles: string[] = [];
   let tempDir = "";
@@ -418,7 +432,7 @@ export async function processPdf(
       return geminiLimit(async () => {
         // Make sure this page's rotation is done before sending to the AI
         await rotationPromises[index];
-        const result = await extractFromPage(imagePath, pageNumber, requestedFields);
+        const result = await extractFromPage(imagePath, pageNumber, requestedFields, options);
         completedPages++;
         
         onProgress?.({

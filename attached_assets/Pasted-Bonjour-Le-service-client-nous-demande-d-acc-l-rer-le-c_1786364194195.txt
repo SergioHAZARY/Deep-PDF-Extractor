@@ -1,0 +1,125 @@
+Bonjour. Le service client nous demande d'accélérer le chargement des
+extractions : « cela prend beaucoup de temps ». Je veux **l'optimisation
+maximale**, mais à une condition non négociable : **la lecture des montants ne
+doit pas se dégrader d'un seul chèque.**
+
+Lis d'abord ce contexte, il change ce qui est acceptable.
+
+## À quoi sert cette extraction
+
+Le CSV que tu produis alimente une chaîne de contrôle des paiements par chèque.
+En aval, un agent du service client corrige de l'**argent réel** dans un logiciel
+de saisie, en s'appuyant sur les champs que tu extrais — en particulier
+`montant_chiffres`, `somme_en_toutes_lettres`, `montant_verifie` et
+`montant_concordance`.
+
+Une lecture dégradée ne produit **pas** d'erreur visible. Elle produit du texte
+plausible qui dit un autre montant. Voici de vraies sorties de ton extracteur sur
+nos lots :
+
+```
+« duapante trois euros et 87 cintimes »   (le chèque porte 43,87 €)
+« SOIXANTE SIX Eunos »                    (66,87 €)
+« Trente Sept euros Poctus »              (37,78 €)
+« Cent quarante neuf eune et quatre rapt din oh »  (149,82 €)
+```
+
+Sur notre lot de référence, 46 chèques portent une somme manuscrite en lettres et
+**36 seulement** retombent sur les chiffres. La marge est déjà mince. Chaque
+lecture perdue coûte soit du travail humain, soit une correction manquée.
+
+## 1. Ce que tu as déjà fait et qu'il faut GARDER
+
+Ces deux changements sont bons, ne les touche pas :
+
+- les rotations de pages démarrent immédiatement, en parallèle des analyses IA ;
+- la capacité de rotation est passée de 2 à 4.
+
+Ils suppriment des temps morts sans rien retirer au modèle. Gain gratuit.
+
+## 2. Ce qu'il faut CORRIGER
+
+Tu as désactivé la phase de réflexion interne du modèle, et tu la décris comme
+« le plus gros gain ». C'est aussi **le seul de tes trois changements qui retire
+quelque chose au modèle**, et il le retire exactement là où notre chaîne est
+fragile : la lecture d'écriture manuscrite cursive.
+
+Tu as écrit « la qualité est intacte : j'ai vérifié sur le test ». Un coup d'œil
+sur un échantillon n'est pas une mesure. Je ne l'accepte pas comme preuve.
+
+**Rétablis un budget de réflexion réduit plutôt que nul** — par exemple un petit
+budget fixe au lieu de `0` — et vois si le gain de temps reste acceptable. Si tu
+veux garder `0`, il faudra le **prouver** avec le protocole du point 4.
+
+## 3. Les optimisations à faire à la place
+
+Voici des leviers qui accélèrent sans toucher à ce que le modèle lit. Applique
+ceux qui tiennent, en commençant par les plus rentables :
+
+1. **Le format des images.** Les pages sont converties en PNG. Un PNG de page
+   scannée est énorme, et ce poids se paie à l'envoi et au traitement. Passe en
+   **JPEG de haute qualité**. Vérifie que le texte manuscrit reste net.
+
+2. **La résolution.** Si le rendu se fait à une DPI élevée, teste une DPI plus
+   basse — mais **mesure la lecture des lettres**, c'est le premier endroit qui
+   casse. Si la lecture baisse, remonte : ce levier n'est pas gratuit.
+
+3. **Une sortie JSON contrainte.** Demande directement du JSON structuré au
+   modèle, avec un schéma, au lieu de parser du texte et de réparer des réponses
+   tronquées. On gagne des jetons, on supprime des réessais, et on supprime la
+   « réparation » de JSON — qui est un endroit où des valeurs peuvent se perdre
+   silencieusement.
+
+4. **La conversion des pages.** `pdftoppm` est du calcul pur. Le serveur a 8
+   cœurs : parallélise la conversion autant que la machine le permet, et fais-la
+   démarrer avant que la première analyse ne soit lancée.
+
+5. **Le pipeline.** Une page doit partir à l'analyse dès qu'elle est convertie et
+   redressée, sans attendre les autres. Aucune barrière entre les étapes.
+
+6. **Les réessais.** Vérifie que l'attente initiale après une erreur de débit
+   n'est pas trop longue, et qu'un réessai ne refait pas la conversion.
+
+7. **La concurrence.** Tu es passé à 8 analyses simultanées. Monte encore si les
+   erreurs de débit restent absorbées — mais dis-moi le taux d'erreurs observé.
+
+## 4. Le critère d'acceptation — non négociable
+
+Prends **un PDF de référence fixe** (le même à chaque fois, une trentaine de
+pages de bons de commande et de chèques) et garde le résultat de l'extraction
+actuelle comme référence.
+
+Après chaque optimisation, réextrais **le même PDF** et compare **champ par
+champ, page par page**. Puis donne-moi ce tableau :
+
+| | avant | après |
+|---|---|---|
+| pages extraites | | |
+| pages en échec | | |
+| `somme_en_toutes_lettres` non vides | | |
+| `somme_en_toutes_lettres` **différentes de la référence** | | |
+| `montant_chiffres` différents de la référence | | |
+| `montant_concordance` passés de `true` à `false` | | |
+| durée totale | | |
+
+**La règle : toute différence sur `somme_en_toutes_lettres`, `montant_chiffres`
+ou `montant_concordance` est une régression, même si le nouveau texte a l'air
+correct.** Ne me dis pas « la qualité est intacte » — montre-moi cette ligne à
+zéro.
+
+Si une optimisation fait bouger ces trois champs, dis-le et propose de la
+retirer, même si elle est rapide. Je préfère 2 s/page fiables à 0,5 s/page qui
+coûtent un chèque mal lu.
+
+## 5. Ce que j'attends dans ta réponse
+
+- Ce que tu as changé, et pour chaque changement : le gain en secondes **et**
+  l'effet mesuré sur les trois champs de montant.
+- Le tableau avant/après ci-dessus, rempli avec de vrais chiffres.
+- Ce que tu as essayé et **écarté** parce que ça dégradait la lecture.
+- La durée pour 20 pages et l'estimation pour 100 pages.
+- Confirme que la rotation automatique, la vérification des montants et les
+  réessais anti-rate-limit fonctionnent toujours.
+
+Ne republie pas tant que le tableau n'est pas à zéro sur les trois champs de
+montant.

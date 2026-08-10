@@ -1,0 +1,85 @@
+/**
+ * Extraction quality/speed benchmark.
+ * Runs the same reference PDF through several configs and compares
+ * montant fields page by page against the baseline (max quality).
+ *
+ * Usage: tsx scripts/benchmark-extraction.ts [variant...]
+ *   variants: baseline baseline2 nothink think512
+ */
+import { processPdf, type PageExtractionResult } from "../server/pdf-processor";
+import * as fs from "fs";
+
+const PDF = "attached_assets/05112025FR_FID_50CH5_compressed_1768291910080.pdf";
+const PAGES = 30;
+const FIELDS =
+  "num_client, nom_client, check_number, somme_en_toutes_lettres, montant_chiffres, montant_verifie, montant_concordance";
+const OUT_DIR = "/tmp/bench-results";
+
+const VARIANTS: Record<string, { thinkingBudget?: number }> = {
+  baseline: {}, // model default (dynamic thinking) = max quality reference
+  baseline2: {}, // same config again -> measures run-to-run noise
+  nothink: { thinkingBudget: 0 },
+  think512: { thinkingBudget: 512 },
+};
+
+async function run(name: string) {
+  const opts = VARIANTS[name];
+  const t0 = Date.now();
+  const pages = await processPdf(PDF, FIELDS, undefined, PAGES, opts);
+  const secs = (Date.now() - t0) / 1000;
+  fs.mkdirSync(OUT_DIR, { recursive: true });
+  fs.writeFileSync(`${OUT_DIR}/${name}.json`, JSON.stringify({ secs, pages }, null, 2));
+  console.log(`[${name}] done in ${secs.toFixed(1)}s, ${pages.length} pages`);
+}
+
+function norm(v: unknown): string {
+  if (v === null || v === undefined) return "";
+  return String(v).toLowerCase().replace(/[\s.,'€-]+/g, " ").trim();
+}
+
+function compare(refName: string, testName: string) {
+  const ref = JSON.parse(fs.readFileSync(`${OUT_DIR}/${refName}.json`, "utf8"));
+  const test = JSON.parse(fs.readFileSync(`${OUT_DIR}/${testName}.json`, "utf8"));
+  const fields = ["somme_en_toutes_lettres", "montant_chiffres", "montant_concordance"];
+  const stats: Record<string, number> = {};
+  for (const f of fields) stats[f] = 0;
+  let refNonEmpty = 0, testNonEmpty = 0, trueToFalse = 0;
+  let refErrors = 0, testErrors = 0;
+
+  for (const rp of ref.pages as PageExtractionResult[]) {
+    const tp = (test.pages as PageExtractionResult[]).find((p) => p.page_number === rp.page_number);
+    if (rp.error) refErrors++;
+    if (!tp || tp.error) testErrors++;
+    if (!tp) continue;
+    if (norm(rp.somme_en_toutes_lettres) !== "") refNonEmpty++;
+    if (norm(tp.somme_en_toutes_lettres) !== "") testNonEmpty++;
+    for (const f of fields) {
+      if (norm(rp[f]) !== norm(tp[f])) {
+        stats[f]++;
+        console.log(`  page ${rp.page_number} ${f}: "${rp[f]}" -> "${tp[f]}"`);
+      }
+    }
+    if (rp.montant_concordance === true && tp.montant_concordance === false) trueToFalse++;
+  }
+
+  console.log(`\n=== ${testName} vs ${refName} ===`);
+  console.log(`pages: ref=${ref.pages.length} test=${test.pages.length}`);
+  console.log(`errors: ref=${refErrors} test=${testErrors}`);
+  console.log(`somme non vides: ref=${refNonEmpty} test=${testNonEmpty}`);
+  for (const f of fields) console.log(`${f} diffs: ${stats[f]}`);
+  console.log(`concordance true->false: ${trueToFalse}`);
+  console.log(`durée: ref=${ref.secs.toFixed(1)}s test=${test.secs.toFixed(1)}s`);
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  for (const a of args) {
+    if (a.startsWith("compare:")) {
+      const [, refName, testName] = a.split(":");
+      compare(refName, testName);
+    } else {
+      await run(a);
+    }
+  }
+}
+main().catch((e) => { console.error(e); process.exit(1); });
