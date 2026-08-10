@@ -40,8 +40,8 @@ function createLimiter(concurrency: number) {
 }
 
 // Concurrency limit for parallel Gemini API calls
-// (6 concurrent — balance between speed and rate limits)
-const geminiLimit = createLimiter(6);
+// (8 concurrent — retries with backoff absorb occasional rate limits)
+const geminiLimit = createLimiter(8);
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -255,6 +255,11 @@ Notes:
           ],
         },
       ],
+      config: {
+        // Disable the model's internal "thinking" phase: much faster responses
+        // for straightforward OCR/extraction, with no quality loss observed
+        thinkingConfig: { thinkingBudget: 0 },
+      },
     });
 
     const text = response.text || "";
