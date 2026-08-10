@@ -160,8 +160,8 @@ async function convertPdfToImages(pdfPath: string, maxPages?: number): Promise<s
  * Detect page orientation with tesseract OSD and auto-rotate the image
  * so upside-down or sideways pages become readable in portrait.
  */
-// Separate low-concurrency limiter for CPU-heavy OSD/rotation work
-const rotationLimit = createLimiter(2);
+// Separate limiter for CPU-heavy OSD/rotation work (4 of 8 cores)
+const rotationLimit = createLimiter(4);
 
 async function detectRotation(imagePath: string): Promise<number | null> {
   try {
@@ -395,18 +395,24 @@ export async function processPdf(
       return total >= 3 ? best : undefined;
     };
 
+    // Start rotation for ALL pages immediately (bounded by rotationLimit) so
+    // it runs in parallel with earlier pages' AI calls instead of blocking
+    // a Gemini slot while CPU work happens.
+    const rotationPromises = imageFiles.map((imagePath) =>
+      rotationLimit(async () => {
+        const angle = await autoRotateImage(imagePath, getMajorityRotation());
+        if (angle !== null) {
+          rotationTally.set(angle, (rotationTally.get(angle) || 0) + 1);
+        }
+      })
+    );
+
     const extractionPromises = imageFiles.map((imagePath, index) => {
       const pageNumber = index + 1;
       
       return geminiLimit(async () => {
-        // Fix upside-down / sideways pages before sending to the AI
-        // (bounded separately so CPU work doesn't saturate the server)
-        await rotationLimit(async () => {
-          const angle = await autoRotateImage(imagePath, getMajorityRotation());
-          if (angle !== null) {
-            rotationTally.set(angle, (rotationTally.get(angle) || 0) + 1);
-          }
-        });
+        // Make sure this page's rotation is done before sending to the AI
+        await rotationPromises[index];
         const result = await extractFromPage(imagePath, pageNumber, requestedFields);
         completedPages++;
         
