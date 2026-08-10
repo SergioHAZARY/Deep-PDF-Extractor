@@ -7,7 +7,7 @@ import {
   AccordionItem,
   AccordionTrigger,
 } from "@/components/ui/accordion";
-import { Copy, Download, Check, FileText, ChevronDown } from "lucide-react";
+import { Copy, Download, Check, FileText, ChevronDown, AlertTriangle } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { ExtractionResult, PageResult } from "@shared/schema";
 
@@ -18,6 +18,9 @@ interface JsonViewerProps {
 export function JsonViewer({ result }: JsonViewerProps) {
   const [copied, setCopied] = useState(false);
   const [viewMode, setViewMode] = useState<"json" | "pages">("pages");
+  const [showOnlyMismatches, setShowOnlyMismatches] = useState(false);
+
+  const mismatchCount = result.pages.filter(hasAmountMismatch).length;
 
   const copyToClipboard = async () => {
     await navigator.clipboard.writeText(JSON.stringify(result, null, 2));
@@ -62,6 +65,23 @@ export function JsonViewer({ result }: JsonViewerProps) {
           <Badge variant="secondary" data-testid="badge-page-count">
             {result.totalPages} {result.totalPages === 1 ? "page" : "pages"}
           </Badge>
+          {mismatchCount > 0 && (
+            <Badge
+              variant="destructive"
+              className="cursor-pointer gap-1"
+              onClick={() => setShowOnlyMismatches((v) => !v)}
+              data-testid="badge-mismatch-count"
+              title={
+                showOnlyMismatches
+                  ? "Afficher toutes les pages"
+                  : "Afficher uniquement les pages à vérifier"
+              }
+            >
+              <AlertTriangle className="h-3 w-3" />
+              {mismatchCount} {mismatchCount === 1 ? "montant à vérifier" : "montants à vérifier"}
+              {showOnlyMismatches ? " ✕" : ""}
+            </Badge>
+          )}
         </div>
         <div className="flex items-center gap-2">
           <div className="flex rounded-md border">
@@ -116,9 +136,12 @@ export function JsonViewer({ result }: JsonViewerProps) {
           </div>
         ) : (
           <Accordion type="multiple" defaultValue={["page-1"]} className="space-y-2">
-            {result.pages.map((page, index) => (
-              <PageAccordionItem key={index} page={page} index={index} />
-            ))}
+            {result.pages
+              .map((page, index) => ({ page, index }))
+              .filter(({ page }) => !showOnlyMismatches || hasAmountMismatch(page))
+              .map(({ page, index }) => (
+                <PageAccordionItem key={index} page={page} index={index} />
+              ))}
           </Accordion>
         )}
       </div>
@@ -142,6 +165,7 @@ function PageAccordionItem({
   index: number;
 }) {
   const hasError = !!page.error;
+  const amountMismatch = hasAmountMismatch(page);
   const fields = Object.entries(page).filter(
     ([key]) => key !== "page_number" && key !== "error"
   );
@@ -164,6 +188,16 @@ function PageAccordionItem({
           {hasError && (
             <Badge variant="destructive" className="text-xs">
               Error
+            </Badge>
+          )}
+          {!hasError && amountMismatch && (
+            <Badge
+              variant="destructive"
+              className="gap-1 text-xs"
+              data-testid={`badge-mismatch-page-${page.page_number}`}
+            >
+              <AlertTriangle className="h-3 w-3" />
+              Montant à vérifier
             </Badge>
           )}
           {!hasError && (
@@ -196,6 +230,11 @@ function PageAccordionItem({
       </AccordionContent>
     </AccordionItem>
   );
+}
+
+function hasAmountMismatch(page: PageResult): boolean {
+  const value = (page as Record<string, unknown>)["montant_concordance"];
+  return value === false || value === "false";
 }
 
 function csvCell(value: unknown): string {
