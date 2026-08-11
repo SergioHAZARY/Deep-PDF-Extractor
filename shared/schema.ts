@@ -13,12 +13,19 @@ export interface PageResult {
   error?: string;
 }
 
+/** Structural alert on a page: unreadable, empty, or missing its cheque/order pair. */
+export interface PageAnomaly {
+  page_number: number;
+  raison: string;
+}
+
 export interface ExtractionResult {
   filename: string;
   totalPages: number;
   extractedAt: string;
   fields: string[];
   pages: PageResult[];
+  anomalies?: PageAnomaly[];
 }
 
 export interface ProcessingProgress {

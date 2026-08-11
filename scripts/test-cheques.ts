@@ -4,7 +4,7 @@
  * attached cheque images and asserts the expected readings.
  * Exit code != 0 on any failure.
  */
-import { processImages, convertPdfToImages, createRotationState, fixLostSeparator, applyPairGuard, parseEuroNumber } from "../server/pdf-processor";
+import { processImages, convertPdfToImages, createRotationState, fixLostSeparator, applyPairGuard, parseEuroNumber, computePageAnomalies } from "../server/pdf-processor";
 import { PDFDocument } from "pdf-lib";
 import * as fs from "fs";
 import * as path from "path";
@@ -173,8 +173,33 @@ function testParseEuro(): number {
   return failures;
 }
 
+/** Structural completeness: the pages 55/56 case — an unread pair must be flagged, never silent. */
+function testAnomalies(): number {
+  const cheque = (n: number) => ({ page_number: n, montant_verifie: 54.87, montant_chiffres: "54,87" });
+  const order = (n: number) => ({ page_number: n, montant_verifie: null, total_price: "54,87", num_client: "X1" });
+  const empty = (n: number) => ({ page_number: n, montant_verifie: null, montant_chiffres: null, total_price: null, num_client: null });
+  const err = (n: number) => ({ page_number: n, error: "API error" });
+  const cases: Array<{ label: string; pages: any[]; expect: number[] }> = [
+    { label: "lot complet sans anomalie", pages: [cheque(1), order(2), cheque(3), order(4)], expect: [] },
+    // The client's case: cheque page unreadable -> empty page flagged AND its order flagged unpaired
+    { label: "chèque illisible p55 -> p55+p56 signalées", pages: [cheque(53), order(54), empty(55), order(56)], expect: [55, 56] },
+    { label: "page en erreur signalée", pages: [cheque(1), order(2), err(3), order(4)], expect: [3, 4] },
+    { label: "chèque sans bon adjacent signalé", pages: [cheque(1), order(2), cheque(4)], expect: [4] },
+    { label: "lot sans chèques (pas de pairage exigé)", pages: [order(1), order(2)], expect: [] },
+  ];
+  let failures = 0;
+  for (const c of cases) {
+    const got = computePageAnomalies(c.pages as any).map((a) => a.page_number).sort((x, y) => x - y);
+    const ok = JSON.stringify(got) === JSON.stringify(c.expect);
+    if (!ok) failures++;
+    console.log(`${ok ? "PASS" : "FAIL"} [anomalies] ${c.label}: pages signalées ${JSON.stringify(got)} (attendu ${JSON.stringify(c.expect)})`);
+  }
+  return failures;
+}
+
 async function main() {
   let failures = testSeparatorGuard();
+  failures += testAnomalies();
   failures += testPairGuard();
   failures += testParseEuro();
   failures += await testMullerPages(Number(process.env.RUNS || "3"));

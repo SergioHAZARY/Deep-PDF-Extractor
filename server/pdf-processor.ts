@@ -739,6 +739,51 @@ export function applyPairGuard(pages: PageExtractionResult[]): PageExtractionRes
   });
 }
 
+/**
+ * Structural completeness check (client case: an unread cheque/order pair on
+ * pages 55/56 sailed through unnoticed because downstream controls only see
+ * pages that produced data). Every page must be classifiable as a cheque or
+ * an order; in a paired lot, every cheque must have an adjacent order and
+ * vice-versa. Pages that fail are reported as anomalies — the tool must say
+ * "this page produced nothing, check it by hand" instead of staying silent.
+ */
+export function computePageAnomalies(
+  pages: PageExtractionResult[]
+): { page_number: number; raison: string }[] {
+  const nonEmpty = (v: unknown) => v !== null && v !== undefined && v !== "";
+  const isCheque = (p: PageExtractionResult) =>
+    nonEmpty(p.montant_verifie) || nonEmpty(p.montant_chiffres) ||
+    nonEmpty(p.somme_en_toutes_lettres) || nonEmpty(p.check_number);
+  const isOrder = (p: PageExtractionResult) =>
+    !isCheque(p) && (nonEmpty(p.total_price) || nonEmpty(p.order_number) || nonEmpty(p.num_client));
+
+  const cheques = pages.filter(isCheque);
+  const orders = pages.filter(isOrder);
+  const pairedLot = cheques.length > 0 && orders.length > 0;
+  const byNum = new Map(pages.map((p) => [p.page_number, p]));
+  const hasAdjacent = (p: PageExtractionResult, pred: (q: PageExtractionResult) => boolean) =>
+    [1, -1].some((d) => {
+      const nb = byNum.get(p.page_number + d);
+      return nb !== undefined && pred(nb);
+    });
+
+  const anomalies: { page_number: number; raison: string }[] = [];
+  for (const p of pages) {
+    if (p.error) {
+      anomalies.push({ page_number: p.page_number, raison: `Erreur d'extraction — page non lue (${p.error})` });
+    } else if (isEmptyResult(p)) {
+      anomalies.push({ page_number: p.page_number, raison: "Aucune donnée lue — page à vérifier manuellement" });
+    } else if (pairedLot && isCheque(p) && !hasAdjacent(p, isOrder)) {
+      anomalies.push({ page_number: p.page_number, raison: "Chèque sans bon de commande adjacent — paire incomplète" });
+    } else if (pairedLot && isOrder(p) && !hasAdjacent(p, isCheque)) {
+      anomalies.push({ page_number: p.page_number, raison: "Bon de commande sans chèque adjacent — paiement possiblement non saisi" });
+    } else if (pairedLot && !isCheque(p) && !isOrder(p)) {
+      anomalies.push({ page_number: p.page_number, raison: "Page ni chèque ni bon de commande — à vérifier manuellement" });
+    }
+  }
+  return anomalies;
+}
+
 /** True when a result has no usable data (all requested fields null/empty). */
 function isEmptyResult(result: PageExtractionResult): boolean {
   if (result.error) return true;

@@ -8,6 +8,7 @@ import {
   processPdf,
   processImages,
   applyPairGuard,
+  computePageAnomalies,
   convertPdfToImages,
   createRotationState,
   type RotationState,
@@ -117,6 +118,7 @@ export async function registerRoutes(
         extractedAt: new Date().toISOString(),
         fields: parseFields(fields),
         pages,
+        anomalies: computePageAnomalies(pages),
       };
 
       await storage.saveExtraction(result);
@@ -314,6 +316,7 @@ export async function registerRoutes(
           extractedAt: new Date().toISOString(),
           fields: parseFields(ctx.fields),
           pages,
+          anomalies: computePageAnomalies(pages),
         };
         await storage.saveExtraction(result);
         completeJob(jobId, result);

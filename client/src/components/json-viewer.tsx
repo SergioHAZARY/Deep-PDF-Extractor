@@ -9,7 +9,7 @@ import {
 } from "@/components/ui/accordion";
 import { Copy, Download, Check, FileText, ChevronDown, AlertTriangle } from "lucide-react";
 import { cn } from "@/lib/utils";
-import type { ExtractionResult, PageResult } from "@shared/schema";
+import type { ExtractionResult, PageResult, PageAnomaly } from "@shared/schema";
 
 interface JsonViewerProps {
   result: ExtractionResult;
@@ -21,6 +21,7 @@ export function JsonViewer({ result }: JsonViewerProps) {
   const [showOnlyMismatches, setShowOnlyMismatches] = useState(false);
 
   const mismatchCount = result.pages.filter(hasAmountMismatch).length;
+  const anomalies = result.anomalies ?? [];
 
   const copyToClipboard = async () => {
     await navigator.clipboard.writeText(JSON.stringify(result, null, 2));
@@ -45,7 +46,7 @@ export function JsonViewer({ result }: JsonViewerProps) {
   const downloadCsv = () => {
     const timestamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, "_");
     const filename = `extracted_data_${timestamp}.csv`;
-    const blob = new Blob(["\uFEFF" + buildCsv(result.pages)], {
+    const blob = new Blob(["\uFEFF" + buildCsv(result.pages, anomalies)], {
       type: "text/csv;charset=utf-8;",
     });
     const url = URL.createObjectURL(blob);
@@ -65,6 +66,18 @@ export function JsonViewer({ result }: JsonViewerProps) {
           <Badge variant="secondary" data-testid="badge-page-count">
             {result.totalPages} {result.totalPages === 1 ? "page" : "pages"}
           </Badge>
+          {anomalies.length > 0 && (
+            <Badge
+              variant="destructive"
+              className="gap-1"
+              data-testid="badge-anomaly-count"
+              title={anomalies.map((a) => `p.${a.page_number} : ${a.raison}`).join("\n")}
+            >
+              <AlertTriangle className="h-3 w-3" />
+              {anomalies.length} {anomalies.length === 1 ? "page incomplète" : "pages incomplètes"} (p.{" "}
+              {anomalies.map((a) => a.page_number).join(", ")})
+            </Badge>
+          )}
           {mismatchCount > 0 && (
             <Badge
               variant="destructive"
@@ -252,7 +265,13 @@ function csvCell(value: unknown): string {
   return s;
 }
 
-function buildCsv(pages: PageResult[]): string {
+function buildCsv(pages: PageResult[], anomalies: PageAnomaly[] = []): string {
+  // Structural alerts travel with the data: a page that produced nothing or
+  // lost its cheque/order pair must be visible in the CSV, not silently blank.
+  const alertByPage = new Map(anomalies.map((a) => [a.page_number, a.raison]));
+  if (alertByPage.size > 0) {
+    pages = pages.map((p) => ({ ...p, alerte_controle: alertByPage.get(p.page_number) ?? "" }));
+  }
   // Collect all field names across pages, keeping first-seen order,
   // with page_number first and error last
   const keys: string[] = [];
