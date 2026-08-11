@@ -4,7 +4,8 @@
  * attached cheque images and asserts the expected readings.
  * Exit code != 0 on any failure.
  */
-import { processImages, createRotationState, fixLostSeparator } from "../server/pdf-processor";
+import { processImages, convertPdfToImages, createRotationState, fixLostSeparator } from "../server/pdf-processor";
+import { PDFDocument } from "pdf-lib";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
@@ -65,8 +66,59 @@ function testSeparatorGuard(): number {
   return failures;
 }
 
+/**
+ * Permanent case (client lot 20072026FR ATLAS III FID 50CH7, MULLER):
+ * cheque p19 + order form p20, amount 64,87 € — the comma was once lost
+ * (rendered 6487 on BOTH pages). The cheque box must give 64.87 and the
+ * order total must keep its separator.
+ */
+async function testMullerPages(runs: number): Promise<number> {
+  const SRC = "attached_assets/0_20072026FR_ATLAS_III_FID_50CH7_BDC_1786442364601.pdf";
+  const FIELDS =
+    "somme_en_toutes_lettres, montant_chiffres, montant_verifie, montant_concordance, montant_lettres_valeur, total_price";
+  const fs2 = fs, path2 = path;
+  const tmp = fs2.mkdtempSync(path2.join(os.tmpdir(), "muller-test-"));
+  let failures = 0;
+  try {
+    const src = await PDFDocument.load(new Uint8Array(fs2.readFileSync(SRC)), { ignoreEncryption: true });
+    const doc = await PDFDocument.create();
+    const pages = await doc.copyPages(src, [18, 19]);
+    for (const p of pages) doc.addPage(p);
+    const pdfPath = path2.join(tmp, "p19-20.pdf");
+    fs2.writeFileSync(pdfPath, await doc.save());
+    for (let r = 1; r <= runs; r++) {
+      const images = await convertPdfToImages(pdfPath);
+      const res = await processImages(images, 1, FIELDS, createRotationState());
+      for (const p of res) {
+        let ok: boolean;
+        let label: string;
+        if (p.page_number === 1) {
+          label = "MULLER cheque p19 (64,87)";
+          // The box must give 64.87 with its separator transcribed literally.
+          ok =
+            p.montant_verifie === 64.87 &&
+            typeof p.montant_chiffres === "string" &&
+            /64\s*[,.€E]+\s*87/i.test(p.montant_chiffres);
+        } else {
+          label = "MULLER order p20 (total 64,87)";
+          const t = p.total_price;
+          ok = typeof t === "string" && /64\s*[,.]\s*87/.test(t);
+        }
+        if (!ok) failures++;
+        console.log(
+          `${ok ? "PASS" : "FAIL"} run${r} [${label}]: chiffres=${JSON.stringify(p.montant_chiffres)} verifie=${JSON.stringify(p.montant_verifie)} total_price=${JSON.stringify(p.total_price)} lettres_val=${JSON.stringify(p.montant_lettres_valeur)} conc=${JSON.stringify(p.montant_concordance)}`
+        );
+      }
+    }
+  } finally {
+    fs2.rmSync(tmp, { recursive: true, force: true });
+  }
+  return failures;
+}
+
 async function main() {
   let failures = testSeparatorGuard();
+  failures += await testMullerPages(Number(process.env.RUNS || "3"));
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cheque-test-"));
   try {
     const runs = Number(process.env.RUNS || "3");
