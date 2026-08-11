@@ -643,6 +643,60 @@ export function fixLostSeparator(page: PageExtractionResult): PageExtractionResu
   return page;
 }
 
+/**
+ * Parse a euro amount that may come as a number or a literal transcription
+ * ("64,87", "64.87 €", "144 83", "64€90", "24E89"). On these documents a
+ * space, comma, period, dash, "€" or "E" between the euro part and exactly
+ * two digits is a DECIMAL separator — never thousands grouping (the client's
+ * own case: "54 87" must be 54.87, not 5487). Anything ambiguous → null.
+ */
+export function parseEuroNumber(x: unknown): number | null {
+  if (typeof x === "number" && Number.isFinite(x)) return x;
+  if (typeof x !== "string") return null;
+  const s = x.trim().replace(/^€\s*/, "").replace(/[\s€.,-]+$/, "");
+  // euros + decimal separator + exactly two cent digits
+  let m = s.match(/^(\d{1,6})\s*[\s,.\u20AC€E-]+\s*(\d{2})$/i);
+  if (m) return parseInt(m[1], 10) + parseInt(m[2], 10) / 100;
+  // bare integer euros, no separator at all
+  m = s.match(/^(\d{1,6})$/);
+  if (m) return parseInt(m[1], 10);
+  return null;
+}
+
+/**
+ * Second lost-separator guard, NUMERIC witness (client spec): a cheque whose
+ * box reads exactly 100x the order total of the paired page has lost its
+ * separator — no lock on the literal transcription here, because the witness
+ * is a number, not a cursive reading. The ratio must be EXACT to the cent
+ * (box = total × 100); any other disagreement changes nothing (repair, not
+ * arbitration). The witness page must be an order page (no cheque box of its
+ * own) adjacent to the cheque. Only montant_verifie is restored;
+ * montant_chiffres stays the literal transcription.
+ */
+export function applyPairGuard(pages: PageExtractionResult[]): PageExtractionResult[] {
+  const byNum = new Map(pages.map((p) => [p.page_number, p]));
+  return pages.map((page) => {
+    const v = page.montant_verifie;
+    if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return page;
+    for (const d of [1, -1]) {
+      const nb = byNum.get(page.page_number + d);
+      // The witness must be an order page, not another cheque (a cheque page
+      // can hallucinate total_price from its own box).
+      if (!nb || nb.montant_verifie != null) continue;
+      const t = parseEuroNumber(nb.total_price);
+      if (t === null || t <= 0 || t === v) continue;
+      if (Math.round(v * 100) === Math.round(t * 100) * 100) {
+        const fixed = Math.round(t * 100) / 100;
+        console.log(
+          `[pair-guard] page ${page.page_number}: box ${v} = 100x order total ${t} (page ${nb.page_number}) → montant_verifie=${fixed}`
+        );
+        return { ...page, montant_verifie: fixed };
+      }
+    }
+    return page;
+  });
+}
+
 /** True when a result has no usable data (all requested fields null/empty). */
 function isEmptyResult(result: PageExtractionResult): boolean {
   if (result.error) return true;
@@ -726,8 +780,9 @@ export async function processImages(
     });
   });
 
-  const results = await Promise.all(extractionPromises);
+  let results = await Promise.all(extractionPromises);
   results.sort((a, b) => a.page_number - b.page_number);
+  results = applyPairGuard(results);
 
   const n = imageFiles.length || 1;
   console.log(

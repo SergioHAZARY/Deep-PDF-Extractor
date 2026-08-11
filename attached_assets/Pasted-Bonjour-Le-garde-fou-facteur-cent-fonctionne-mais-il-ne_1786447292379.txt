@@ -1,0 +1,95 @@
+Bonjour. Le garde-fou facteur cent fonctionne, mais il ne couvre qu'un cas sur
+dix. Sur un lot réel de 50 chèques, mon contrôle affiche :
+
+```
+Total des chèques lus     50 981,01 €   pour 50 chèques
+Total saisi SUSI           2 525,10 €   pour 48 lignes
+Lectures douteuses        -48 392,18 €  sur 10 clients
+```
+
+Un lot de catalogue Atlas For Men, c'est 20 à 150 € par chèque. **Dix chèques
+ressortent donc à environ cent fois leur valeur** — 4 839 € en moyenne.
+
+Ce n'est pas un cas isolé : c'est **un chèque sur cinq** de ce lot.
+
+## Pourquoi ton garde-fou ne les attrape pas
+
+Tu exiges trois conditions cumulées, dont celle-ci :
+
+> la transcription littérale de la case est sans aucun séparateur visible
+> (« 6487 » oui ; « 6 487,00 » ou « 568 98 » jamais)
+
+Cette condition est **juste pour le témoin des lettres** — une lecture de cursive
+peut se tromper, et sans ce verrou tu ramènerais un vrai montant à un centième.
+Ta revue avait raison de l'exiger là.
+
+Mais elle est **trop stricte dès que le témoin est un nombre**. J'ai fait la même
+erreur de mon côté, et c'est en la corrigeant que j'ai vu le problème : sur ces
+dix chèques, le total du bon de commande et la ligne SUSI s'accordent, et la case
+vaut exactement cent fois ce montant. Un chèque de 5 487,00 € pour une commande
+de 54,87 €, ça n'existe pas — que la case porte une virgule ou non.
+
+## Ce que je te demande
+
+### 1. Étendre le garde-fou au témoin chiffré
+
+Aujourd'hui, tu ne compares qu'avec les euros lus en lettres. Ajoute le total du
+bon de commande comme second témoin, avec des conditions différentes :
+
+- **témoin = les lettres** → garde tes trois conditions actuelles, verrou du
+  séparateur compris. Rien à changer.
+- **témoin = un nombre** (total du bon de commande de la même paire de pages) →
+  la seule condition est que le rapport soit **exactement** de cent. Pas de
+  verrou sur la transcription.
+
+Le rapport doit être exact au centime : `case = total × 100`. Un simple écart ne
+déclenche rien — sinon la réparation redevient l'arbitrage que nous avons écarté
+ensemble.
+
+Et comme toujours : `montant_chiffres` reste la **transcription littérale**. Seul
+`montant_verifie` porte la valeur rétablie.
+
+### 2. Me dire ce que les dix cases contiennent réellement
+
+C'est ce qui m'intéresse le plus, parce que ça peut supprimer le problème à la
+racine plutôt que le rattraper.
+
+Sur ces dix pages, que renvoie exactement le modèle dans `montant_chiffres` —
+`5487` ? `5487,00` ? `54 87` ? `5487.00` ? Autre chose ?
+
+Selon la réponse, la cause diffère :
+
+- **`5487` nu** → la virgule n'est pas vue à l'image. Ta consigne d'une phrase ne
+  suffit pas sur ces graphies-là.
+- **`5487,00`** → la virgule est vue, puis **déplacée**. C'est un problème de
+  format de sortie, pas de lecture — et ce serait beaucoup plus grave, parce que
+  le modèle inventerait des décimales.
+- **`54 87`** → l'espace est transcrit mais interprété comme un séparateur de
+  milliers quelque part dans la chaîne.
+
+Donne-moi les dix valeurs brutes. Sans elles, on rafistole au lieu de corriger.
+
+### 3. Un cas permanent, avec la vraie proportion
+
+Ton banc d'essai teste des pages isolées. Ajoute une vérification **au niveau du
+lot** : sur un lot de référence, le total des montants lus ne doit pas s'écarter
+d'un ordre de grandeur du total des bons de commande.
+
+C'est le test qui aurait attrapé ça tout seul : 50 981 € contre 2 525 €, ça se
+voit sans regarder une seule page.
+
+## Ce que j'ai déjà fait de mon côté
+
+J'ai retiré le verrou du séparateur sur le chemin du témoin chiffré, et mes 325
+vérifications passent, cas miroir compris (lettres 20,88 contre une case à 29,88 :
+rien n'est touché). Mon contrôle rattrapera donc ces dix chèques.
+
+**Mais je rattrape une erreur au lieu de l'éviter.** Si ton extraction rend la
+bonne valeur, mon garde-fou ne sert plus — et c'est ce que je préfère.
+
+## Le protocole ne change pas
+
+Après le changement : `somme_en_toutes_lettres` et `montant_chiffres` à zéro
+différence, et dis-moi sur combien de pages `montant_verifie` bouge. Ne touche ni
+au budget de réflexion, ni à la concurrence adaptative, ni à la séparation des
+deux témoins.

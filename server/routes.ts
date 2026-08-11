@@ -7,6 +7,7 @@ import * as os from "os";
 import {
   processPdf,
   processImages,
+  applyPairGuard,
   convertPdfToImages,
   createRotationState,
   type RotationState,
@@ -295,7 +296,11 @@ export async function registerRoutes(
       try {
         await Promise.all(ctx.batchPromises);
         if (ctx.failed) return;
-        const pages = ctx.results.slice().sort((a, b) => a.page_number - b.page_number);
+        // Re-apply the pair guard across the full job: cheque/order pairs can
+        // straddle a batch boundary, where per-batch application misses them.
+        const pages = applyPairGuard(
+          ctx.results.slice().sort((a, b) => a.page_number - b.page_number)
+        );
         // Require exact coverage 1..totalPages: no gaps, no duplicates
         const seen = new Set(pages.map((p) => p.page_number));
         if (pages.length !== ctx.totalPages || seen.size !== pages.length) {

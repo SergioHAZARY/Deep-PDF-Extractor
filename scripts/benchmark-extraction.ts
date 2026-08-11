@@ -6,7 +6,7 @@
  * Usage: tsx scripts/benchmark-extraction.ts [variant...]
  *   variants: baseline baseline2 nothink think512
  */
-import { processPdf, getRateLimitRetries, getRateLimitWaitMs, type PageExtractionResult } from "../server/pdf-processor";
+import { processPdf, getRateLimitRetries, getRateLimitWaitMs, parseEuroNumber, type PageExtractionResult } from "../server/pdf-processor";
 import * as fs from "fs";
 
 const PDF = "attached_assets/05112025FR_FID_50CH5_compressed_1768291910080.pdf";
@@ -67,6 +67,31 @@ async function run(name: string) {
   console.log(
     `[${name}] total=${secs.toFixed(1)}s firstPage=${firstPageSecs !== null ? (firstPageSecs as number).toFixed(1) : "?"}s retries=${retries} retryWait=${retryWaitSecs.toFixed(1)}s errors=${errors} pages=${pages.length}`
   );
+  lotMagnitudeCheck(name, pages);
+}
+
+/**
+ * Lot-level sanity check (client spec): the sum of cheque amounts read must
+ * stay within one order of magnitude of the sum of order totals. This is the
+ * check that catches "10 cheques read at 100x their value" without looking at
+ * a single page (50 981 € vs 2 525 € is visible from the totals alone).
+ * Only meaningful when the run's fields include total_price.
+ */
+function lotMagnitudeCheck(name: string, pages: PageExtractionResult[]) {
+  let sumCheques = 0, nCheques = 0, sumTotals = 0, nTotals = 0;
+  for (const p of pages) {
+    const v = p.montant_verifie;
+    if (typeof v === "number" && Number.isFinite(v) && v > 0) { sumCheques += v; nCheques++; continue; }
+    const t = parseEuroNumber(p.total_price);
+    if (t !== null && t > 0) { sumTotals += t; nTotals++; }
+  }
+  if (nCheques === 0 || nTotals === 0) return;
+  const ratio = sumCheques / sumTotals;
+  const ok = ratio < 3 && ratio > 1 / 3;
+  console.log(
+    `[${name}] LOT CHECK ${ok ? "OK" : "*** MAGNITUDE MISMATCH ***"}: cheques=${sumCheques.toFixed(2)}€ (${nCheques}) vs order totals=${sumTotals.toFixed(2)}€ (${nTotals}) ratio=${ratio.toFixed(2)}`
+  );
+  if (!ok) process.exitCode = 1;
 }
 
 function norm(v: unknown): string {

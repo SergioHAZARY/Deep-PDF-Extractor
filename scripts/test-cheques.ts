@@ -4,7 +4,7 @@
  * attached cheque images and asserts the expected readings.
  * Exit code != 0 on any failure.
  */
-import { processImages, convertPdfToImages, createRotationState, fixLostSeparator } from "../server/pdf-processor";
+import { processImages, convertPdfToImages, createRotationState, fixLostSeparator, applyPairGuard, parseEuroNumber } from "../server/pdf-processor";
 import { PDFDocument } from "pdf-lib";
 import * as fs from "fs";
 import * as path from "path";
@@ -116,8 +116,67 @@ async function testMullerPages(runs: number): Promise<number> {
   return failures;
 }
 
+/**
+ * Pure unit tests for the NUMERIC-witness pair guard: a cheque box exactly
+ * 100x the adjacent order total lost its separator, no lock on the literal
+ * transcription (the witness is a number). Ratio must be exact to the cent.
+ */
+function testPairGuard(): number {
+  const cheque = (n: number, v: unknown, chiffres: unknown = null) =>
+    ({ page_number: n, montant_verifie: v, montant_chiffres: chiffres });
+  const order = (n: number, total: unknown) =>
+    ({ page_number: n, montant_verifie: null, total_price: total });
+  const cases: Array<{ label: string; pages: any[]; page: number; expect: unknown }> = [
+    // The client's 10-cheque pattern: box "5487,00" (separator VISIBLE) = 100x order total
+    { label: '"5487,00" 5487 vs order 54.87 -> 54.87', pages: [cheque(1, 5487, "5487,00"), order(2, "54,87")], page: 1, expect: 54.87 },
+    // Order page before the cheque also works
+    { label: "order before cheque -> fixed", pages: [order(1, "54,87"), cheque(2, 5487, "5487")], page: 2, expect: 54.87 },
+    // Ratio NOT exact to the cent: untouched (repair, not arbitration)
+    { label: "5488 vs 54.87 untouched (not exactly 100x)", pages: [cheque(1, 5488, "5488"), order(2, "54,87")], page: 1, expect: 5488 },
+    { label: "5487.5 vs 54.87 untouched", pages: [cheque(1, 5487.5, "5487,50"), order(2, "54,87")], page: 1, expect: 5487.5 },
+    // Witness must be an order page: a neighbouring CHEQUE with a total is ignored
+    { label: "cheque neighbour ignored", pages: [cheque(1, 5487, "5487"), { page_number: 2, montant_verifie: 54.87, total_price: "54,87" }], page: 1, expect: 5487 },
+    // Non-adjacent order page: untouched
+    { label: "non-adjacent order untouched", pages: [cheque(1, 5487, "5487"), order(3, "54,87")], page: 1, expect: 5487 },
+    // Normal agreeing pair: untouched
+    { label: "64.87 vs order 64.87 untouched", pages: [cheque(1, 64.87, "64,87€"), order(2, "64,87")], page: 1, expect: 64.87 },
+    // Unparseable/missing total: untouched
+    { label: "garbage total untouched", pages: [cheque(1, 5487, "5487"), order(2, "n/a")], page: 1, expect: 5487 },
+  ];
+  let failures = 0;
+  for (const c of cases) {
+    const out = applyPairGuard(c.pages as any);
+    const got = out.find((p) => p.page_number === c.page)!.montant_verifie;
+    const chiffresPreserved = out.every((p, i) => p.montant_chiffres === (c.pages[i] as any).montant_chiffres);
+    const ok = got === c.expect && chiffresPreserved;
+    if (!ok) failures++;
+    console.log(`${ok ? "PASS" : "FAIL"} [pair-guard] ${c.label}: got ${JSON.stringify(got)}`);
+  }
+  return failures;
+}
+
+/** The client's exact trap: a transcribed space/€ must be a DECIMAL separator, never thousands. */
+function testParseEuro(): number {
+  const cases: Array<[unknown, number | null]> = [
+    ["144 83", 144.83], ["64€90", 64.9], ["38 88€", 38.88], ["54 87", 54.87],
+    ["64,87", 64.87], ["126.72", 126.72], ["€ 73,86-", 73.86], ["€144€83", 144.83],
+    ["24E89", 24.89], ["6487", 6487], ["64", 64], [64.87, 64.87],
+    ["6 487,00", null], ["n/a", null], [null, null], ["", null],
+  ];
+  let failures = 0;
+  for (const [input, expected] of cases) {
+    const got = parseEuroNumber(input);
+    const ok = got === expected;
+    if (!ok) failures++;
+    console.log(`${ok ? "PASS" : "FAIL"} [parse-euro] ${JSON.stringify(input)} -> ${JSON.stringify(got)} (expected ${JSON.stringify(expected)})`);
+  }
+  return failures;
+}
+
 async function main() {
   let failures = testSeparatorGuard();
+  failures += testPairGuard();
+  failures += testParseEuro();
   failures += await testMullerPages(Number(process.env.RUNS || "3"));
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cheque-test-"));
   try {
