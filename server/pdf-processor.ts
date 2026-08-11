@@ -221,8 +221,20 @@ export async function getPdfPageCount(pdfPath: string): Promise<number> {
   }
 }
 
+// Process-wide budget for parallel pdftoppm workers, shared by ALL concurrent
+// conversions (jobs/batches). Configurable via PDF_CONVERT_WORKERS; defaults
+// to the core count, capped at 8.
+const CONVERT_WORKER_BUDGET = envInt("PDF_CONVERT_WORKERS", Math.min(os.cpus().length || 1, 8), 1, 32)!;
+const convertLimiter = createLimiter(CONVERT_WORKER_BUDGET);
+
 /**
- * Convert PDF to images using pdftoppm (poppler)
+ * Convert PDF to images using pdftoppm (poppler).
+ * A single pdftoppm process is single-threaded: on a multi-core machine it
+ * leaves the other cores idle and the conversion of a 100-page PDF becomes
+ * the bottleneck the user sees as a stuck progress bar. We split the page
+ * range across parallel pdftoppm workers (one per core, capped), which is
+ * safe because pdftoppm numbers output files by absolute page number, so
+ * ordering is preserved regardless of which worker produced a page.
  */
 export async function convertPdfToImages(pdfPath: string, maxPages?: number): Promise<string[]> {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pdf-images-"));
@@ -232,13 +244,43 @@ export async function convertPdfToImages(pdfPath: string, maxPages?: number): Pr
   try {
     // JPEG q85 instead of PNG: ~17x faster conversion, ~3x smaller uploads,
     // no measurable difference in text/handwriting extraction (see benchmark)
-    let cmd = `pdftoppm -jpeg -jpegopt quality=85 -r ${DPI} "${pdfPath}" "${outputPrefix}"`;
-    if (maxPages && maxPages > 0) {
-      cmd = `pdftoppm -jpeg -jpegopt quality=85 -r ${DPI} -l ${maxPages} "${pdfPath}" "${outputPrefix}"`;
-    }
+    const totalPages = await getPdfPageCount(pdfPath);
+    const lastPage = maxPages && maxPages > 0 ? Math.min(maxPages, totalPages || maxPages) : totalPages;
+    // At least ~4 pages per worker so tiny PDFs don't pay process-spawn overhead
+    const workers = Math.max(1, Math.min(CONVERT_WORKER_BUDGET, Math.ceil((lastPage || 1) / 4)));
 
-    console.log(`Converting PDF to images at ${DPI} DPI: ${cmd}`);
-    await execAsync(cmd, { maxBuffer: 50 * 1024 * 1024 });
+    const base = `pdftoppm -jpeg -jpegopt quality=85 -r ${DPI}`;
+    if (workers <= 1 || !lastPage) {
+      // Fallback: page count unknown or single core — original sequential path
+      const cmd = lastPage
+        ? `${base} -l ${lastPage} "${pdfPath}" "${outputPrefix}"`
+        : `${base} "${pdfPath}" "${outputPrefix}"`;
+      console.log(`Converting PDF to images at ${DPI} DPI: ${cmd}`);
+      await execAsync(cmd, { maxBuffer: 50 * 1024 * 1024 });
+    } else {
+      const chunk = Math.ceil(lastPage / workers);
+      const jobs: Promise<unknown>[] = [];
+      for (let first = 1; first <= lastPage; first += chunk) {
+        const last = Math.min(first + chunk - 1, lastPage);
+        // The shared limiter caps pdftoppm processes ACROSS all concurrent
+        // jobs/batches, so simultaneous uploads cannot multiply CPU pressure.
+        jobs.push(
+          convertLimiter(() =>
+            execAsync(`${base} -f ${first} -l ${last} "${pdfPath}" "${outputPrefix}"`, {
+              maxBuffer: 50 * 1024 * 1024,
+            })
+          )
+        );
+      }
+      console.log(
+        `Converting PDF to images at ${DPI} DPI: ${lastPage} pages across ${jobs.length} pdftoppm workers (global budget ${CONVERT_WORKER_BUDGET})`
+      );
+      // allSettled: wait for EVERY worker to finish before touching the temp
+      // dir — Promise.all would let siblings keep writing during cleanup.
+      const settled = await Promise.allSettled(jobs);
+      const failed = settled.find((s): s is PromiseRejectedResult => s.status === "rejected");
+      if (failed) throw failed.reason;
+    }
 
     // Get all generated image files
     const files = fs.readdirSync(tempDir);
