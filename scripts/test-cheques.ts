@@ -4,7 +4,7 @@
  * attached cheque images and asserts the expected readings.
  * Exit code != 0 on any failure.
  */
-import { processImages, createRotationState } from "../server/pdf-processor";
+import { processImages, createRotationState, fixLostSeparator } from "../server/pdf-processor";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
@@ -17,9 +17,57 @@ const EXPECTED = 24.89;
 const FIELDS =
   "somme_en_toutes_lettres, montant_chiffres, montant_verifie, montant_concordance, montant_lettres_valeur";
 
-async function main() {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cheque-test-"));
+/**
+ * Pure unit tests for the lost-decimal-separator guard (client case: cheque
+ * 64,87 € rendered 6487; both witnesses agree on the euro part → restore).
+ */
+function testSeparatorGuard(): number {
+  const B = (chiffres: unknown, v: unknown, w: unknown) => ({
+    montant_chiffres: chiffres, montant_verifie: v, montant_lettres_valeur: w,
+  });
+  const cases: Array<{ label: string; in: any; expect: unknown }> = [
+    // The real client case: literal "6487" (no separator), words "Soixante quatre euros" = 64
+    { label: '"6487" 6487 vs 64 -> 64.87', in: B("6487", 6487, 64), expect: 64.87 },
+    // Words with cents, euro parts match too
+    { label: '"6487" 6487 vs 64.87 -> 64.87', in: B("6487", 6487, 64.87), expect: 64.87 },
+    // A visible separator in the literal box = nothing was lost, NEVER touched
+    { label: '"6 487,00" 6487 vs 64 untouched (separator visible)', in: B("6 487,00", 6487, 64), expect: 6487 },
+    { label: '"568 98" 56898 vs 568 untouched (space separator)', in: B("568 98", 56898, 568), expect: 56898 },
+    // The client's mirror case: plain disagreement must NOT be touched
+    { label: "29.88 vs 20.88 untouched", in: B("29,88", 29.88, 20.88), expect: 29.88 },
+    // Integer disagreement without factor-100 coherence: untouched
+    { label: '"2988" 2988 vs 20.88 untouched', in: B("2988", 2988, 20.88), expect: 2988 },
+    // Legit large amount, both witnesses agree: untouched
+    { label: '"6487" 6487 vs 6487 untouched', in: B("6487", 6487, 6487), expect: 6487 },
+    // Words unreadable: report as-is, never guess
+    { label: '"6487" 6487 vs null untouched', in: B("6487", 6487, null), expect: 6487 },
+    // No literal transcription: be conservative, untouched
+    { label: "chiffres null untouched", in: B(null, 6487, 64), expect: 6487 },
+    // Boundaries: v=100/w=1 fires only when literal is separator-less
+    { label: '"100" 100 vs 1 -> 1', in: B("100", 100, 1), expect: 1 },
+    { label: '"1€00" 100 vs 1 untouched', in: B("1€00", 100, 1), expect: 100 },
+    // Degenerate values: untouched
+    { label: "negative untouched", in: B("-6487", -6487, -64), expect: -6487 },
+    { label: "NaN untouched", in: B("6487", NaN, 64), expect: NaN },
+    { label: "w=0 untouched", in: B("6487", 6487, 0), expect: 6487 },
+    // Normal reading: untouched
+    { label: "24.89 vs 24.89 untouched", in: B("24,89E", 24.89, 24.89), expect: 24.89 },
+  ];
   let failures = 0;
+  for (const c of cases) {
+    const out = fixLostSeparator({ page_number: 1, ...c.in });
+    const got = out.montant_verifie;
+    const ok = Number.isNaN(c.expect as number) ? Number.isNaN(got as number) : got === c.expect;
+    const preserved = out.montant_chiffres === c.in.montant_chiffres;
+    if (!ok || !preserved) failures++;
+    console.log(`${ok && preserved ? "PASS" : "FAIL"} [separator-guard] ${c.label}: got ${JSON.stringify(got)}`);
+  }
+  return failures;
+}
+
+async function main() {
+  let failures = testSeparatorGuard();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cheque-test-"));
   try {
     const runs = Number(process.env.RUNS || "3");
     for (let r = 1; r <= runs; r++) {

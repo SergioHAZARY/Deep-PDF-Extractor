@@ -501,6 +501,7 @@ Notes:
 - For "montant_verifie": the amount from the NUMERIC BOX as a plain JSON number with a decimal point (e.g. 24.89), never a string. Remember "€"/"E" can be the decimal separator ("24E89" = 24.89, not 2489) and handwritten digits are easily confused (2 vs 8, 1 vs 7, 4 vs 9) — read the box carefully. Use the amount in words ONLY if the box is absent or unreadable. NEVER return 0 unless zero is explicitly written. If neither is readable, return null.
 - For "montant_lettres_valeur": the amount in words converted to a plain JSON number (e.g. "vingt quatre euros quatre vingt neuf centimes" = 24.89). Do NOT reconcile it with the box — report your reading of the words alone. null if the words are unreadable or missing.
 - For "montant_concordance": true if the amount in words matches the numeric amount, false if they differ, null if either is missing.
+- Never drop a decimal separator from any euro amount (e.g. "total_price" printed "64,87" must never become "6487"). Transcribe it as written; if none is visible, do not invent one.
 - For "nom_client": ALWAYS take the client's full exact name from the order form ("Bon de Commande") — the printed name under the N° Client / Code Avantage header (e.g. "Monsieur Francois VITRY"). NEVER take it from a cheque: the name on a cheque may be incomplete or different. If the page is a cheque (no order form), set nom_client to null.`;
 
     const response = await generateWithRetry({
@@ -543,10 +544,10 @@ Notes:
     // Try to parse as JSON, with repair for truncated responses
     try {
       const parsed = JSON.parse(cleanedText);
-      return {
+      return fixLostSeparator({
         ...parsed,
         page_number: pageNumber,
-      };
+      });
     } catch (parseError) {
       // Try to repair truncated JSON
       let repairedText = cleanedText;
@@ -576,11 +577,11 @@ Notes:
 
       try {
         const parsed = JSON.parse(repairedText);
-        return {
+        return fixLostSeparator({
           ...parsed,
           page_number: pageNumber,
           _repaired: true,
-        };
+        });
       } catch {
         // Last resort: extract what we can with regex
         const extractField = (field: string): string | null => {
@@ -604,6 +605,42 @@ Notes:
       error: `API error: ${errorMessage}`,
     };
   }
+}
+
+/**
+ * Deterministic guard against a LOST DECIMAL SEPARATOR in the cheque box.
+ * If the box value is a plain integer exactly 100x too big AND dividing by 100
+ * makes its euro part match the euros read in words, the separator was lost:
+ * restore it on montant_verifie only. This is NOT arbitration — a mere
+ * disagreement between words and box changes nothing (e.g. words 20.88 vs box
+ * 29.88: 0.2988 has euro part 0, not 20 — untouched). montant_chiffres stays
+ * the literal transcription.
+ */
+export function fixLostSeparator(page: PageExtractionResult): PageExtractionResult {
+  const v = page.montant_verifie;
+  const w = page.montant_lettres_valeur;
+  const literal = page.montant_chiffres;
+  // Only a separator can be "lost" if the literal box transcription shows
+  // NO separator at all: digits only (no comma/period/space/€/E/dash).
+  // "6 487,00" or "568 98" prove a visible separator — never touched.
+  const separatorless =
+    typeof literal === "string" && /^\d{3,}$/.test(literal.trim());
+  if (
+    separatorless &&
+    typeof v === "number" &&
+    typeof w === "number" &&
+    Number.isInteger(v) &&
+    v >= 100 &&
+    v !== w &&
+    Math.floor(v / 100) === Math.floor(w)
+  ) {
+    const fixed = v / 100;
+    console.log(
+      `[separator-guard] page ${page.page_number}: box ${v} vs words ${w} → montant_verifie=${fixed}`
+    );
+    return { ...page, montant_verifie: fixed };
+  }
+  return page;
 }
 
 /** True when a result has no usable data (all requested fields null/empty). */

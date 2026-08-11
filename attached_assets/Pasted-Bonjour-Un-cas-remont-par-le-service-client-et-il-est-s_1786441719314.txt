@@ -1,0 +1,97 @@
+Bonjour. Un cas remonté par le service client, et il est sérieux : un chèque de
+**64,87 €** est ressorti à **6487**. La virgule a disparu.
+
+## Le cas
+
+Lot `20072026FR ATLAS III FID 50CH7`, page 19 (chèque) et page 20 (bon de
+commande), cliente MULLER Lucienne, n° client 14902703.
+
+| source | ce qui a été rendu | le vrai montant |
+|---|---|---|
+| `montant_chiffres` / `amount` (chèque, page 19) | `6487` | 64,87 |
+| `total_price` (bon de commande, page 20) | `6487` | 64,87 |
+| `somme_en_toutes_lettres` | « Soixante quatre euros » | correcte |
+| la saisie SUSI, vérifiée à la main | — | 64,87 |
+
+**Ce qui rend ce cas grave : l'erreur touche les DEUX pages.** Le chèque et le
+bon de commande sont deux images différentes, et tous les deux ressortent à 6487.
+Mes garde-fous croisent les sources entre elles — quand les deux disent la même
+bêtise, plus rien ne les contredit, et mon contrôle a proposé de remplacer 64,87
+par 6 487,00 dans la saisie. Cent fois le montant.
+
+## Ce que je te demande
+
+### 1. Trouver pourquoi la virgule saute
+
+Regarde les deux pages du lot ci-dessus. Ce n'est probablement pas une lecture
+ratée : la valeur `6487` contient les bons chiffres, dans le bon ordre. C'est le
+séparateur qui n'est pas transcrit.
+
+Pistes à vérifier, dans cet ordre :
+
+- Une virgule **manuscrite** fine, ou un point, que le modèle ne voit pas à
+  72 DPI. Sur le bon de commande le montant est imprimé — s'il saute là aussi,
+  la piste de la résolution devient sérieuse.
+- Le passage en **sortie JSON native** : une valeur qui part en nombre plutôt
+  qu'en chaîne peut perdre son séparateur en cours de route. Vérifie ce que le
+  modèle renvoie **avant** ton traitement, brut.
+- Une consigne insuffisante : rien dans le prompt ne dit que ces montants ont
+  **toujours** deux décimales.
+
+### 2. Renforcer la consigne — sans normaliser la transcription
+
+Ces montants sont des sommes en euros : ils ont deux décimales, sauf compte rond.
+Ajoute une instruction claire, du même esprit que celle qui a réglé le `€`
+comme séparateur :
+
+> Un montant en euros porte deux décimales. Transcris le séparateur tel qu'il
+> apparaît — virgule, point, tiret, espace, ou le signe € manuscrit utilisé comme
+> virgule. Ne le supprime jamais. Si aucun séparateur n'est visible et que le
+> nombre a plus de deux chiffres, transcris ce que tu vois sans en inventer un.
+
+**`montant_chiffres` reste la transcription littérale** — ne normalise pas, c'est
+la pièce à conviction. La consigne ne porte que sur le fait de **ne pas perdre**
+ce qui est écrit.
+
+### 3. Faire de `montant_verifie` le garde-fou
+
+`montant_verifie` est un nombre, et tu as déjà les deux témoins. Ajoute une
+cohérence de bon sens :
+
+> Si la case en chiffres et la somme en toutes lettres donnent des ordres de
+> grandeur différents d'un facteur cent, c'est le séparateur de la case qui a été
+> perdu. La partie « euros » de la somme en lettres fait alors référence pour
+> l'ordre de grandeur.
+
+Sur ce cas : lettres « Soixante quatre euros » = 64 ; case lue 6487 ;
+6487 ÷ 100 = 64,87, dont la partie euros vaut 64 — cohérent. Donc
+`montant_verifie` = `64.87`, `montant_chiffres` = la transcription littérale, et
+`montant_concordance` = ce que tu constates.
+
+**Attention à ne pas en faire un arbitrage.** Un simple désaccord entre lettres
+et chiffres ne doit rien déclencher : ce n'est un séparateur perdu que si diviser
+par cent rend le nombre **cohérent avec les euros lus en lettres**. Sinon, tu
+rapportes les deux et tu me laisses trancher, comme convenu.
+
+J'ai implémenté exactement cette règle de mon côté, et elle passe mes tests de
+non-régression, y compris le cas miroir : lettres 20,88 contre une case à 29,88 —
+0,2988 ne donne pas 20 euros, donc rien n'est touché.
+
+### 4. Ajouter les deux pages à ton banc d'essai
+
+Pages 19 et 20 de ce lot, en cas permanent : la case doit donner 64,87 et le
+total du bon de commande aussi.
+
+## Le protocole ne change pas
+
+Après le changement, réextrais la référence : `somme_en_toutes_lettres` et
+`montant_chiffres` à zéro différence, et dis-moi combien de pages voient leur
+`montant_verifie` bouger — c'est là que l'effet doit apparaître, nulle part
+ailleurs.
+
+Ne touche ni au budget de réflexion, ni à la concurrence adaptative, ni à la
+séparation des deux témoins.
+
+**Une exception possible :** si tu établis que la virgule saute à cause des
+72 DPI, dis-le-moi avec la mesure. Ce serait la première raison sérieuse de
+remonter la résolution, et je l'examinerai — mais seulement sur preuve.
