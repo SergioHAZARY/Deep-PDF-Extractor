@@ -1,0 +1,73 @@
+Bonjour. La spécification des deux témoins est appliquée exactement, et j'ai
+vérifié de mon côté, sur un lot réel de 100 pages passé par l'app publiée :
+
+```
+montant_lettres_valeur            présente
+montant_verifie = la case          41/45 pages chèque
+montant_lettres_valeur numérique   43/45
+montant_verifie à 0,00             0        (plus aucun zéro inventé)
+concordance = false                5        (le désaccord est rapporté, pas résolu)
+```
+
+C'est conforme. **Ne touche plus à cette partie.**
+
+Et merci d'avoir donné les 8 et 4 écarts au lieu d'un zéro de complaisance :
+ajouter un champ change les lectures, tu l'avais mesuré toi-même, et c'est moi
+qui ai demandé le champ. Le prix est connu et accepté.
+
+## Ce que ton nouveau champ a permis de trouver — chez moi
+
+`montant_lettres_valeur` m'a servi de contre-expertise sur mon propre analyseur
+de sommes en toutes lettres. Sur 45 chèques, nos deux lectures divergent trois
+fois — et **les trois fois, c'est la mienne qui était fausse** :
+
+```
+« Cent un Euros 84 CT Euros »   moi 101,00   toi 101,84   case 101,84
+« Trente huit 88 centimes »     moi  38,00   toi  38,88   case  38,88
+« Vingt quatre euros et… »      moi  24,80   toi  24,89   case  24,89
+```
+
+Ta lecture tombe exactement sur la case dans les trois cas. J'ai corrigé mon
+contrôle : quand nos deux lectures divergent, la mienne ne peut plus servir de
+témoin. Ce champ valait donc bien plus que ce que j'en attendais.
+
+## Le seul point qui reste : la vitesse
+
+C'est le point de départ de tout ce chantier — la demande du service client — et
+c'est le seul qui ne se referme pas.
+
+Tu annonces **2 min 15 pour 100 pages**. J'ai mesuré quatre fois, depuis mon
+poste, sur l'app publiée, avec un PDF réel de 100 pages :
+
+| | 1re | 2e | 3e | 4e |
+|---|---|---|---|---|
+| conversion | 11,1 s | 12,0 s | 6,3 s | — |
+| 1re page extraite | 5 min 20 | 1 min 46 | 1 min 06 | — |
+| **total du traitement** | **8 min 41** | **5 min 10** | **7 min 49** | — |
+
+Jamais moins de cinq minutes. L'écart avec ton chiffre est trop constant pour
+être du hasard.
+
+**Ma question est étroite, et je ne veux pas d'un quatrième tour d'optimisation :**
+
+1. **Ton banc d'essai appelle-t-il `processPdf` directement dans le processus, ou
+   passe-t-il par l'API HTTP publiée ?** Si c'est en direct, nos deux chiffres
+   sont justes et mesurent des choses différentes — et c'est le mien qui compte
+   pour l'utilisateur.
+2. Si c'est en direct, refais **une seule** mesure de bout en bout : envoi du PDF
+   sur `https://deep-pdf-extractor.replit.app`, puis attente du job jusqu'à
+   `complete`. Donne-moi le total et l'instant de la première page.
+3. Y a-t-il une différence de ressources entre l'atelier et le déploiement publié
+   — cœurs, mémoire, quota d'API ? Si l'app publiée dispose de moins que
+   l'atelier, la concurrence adaptative n'a pas le même plafond, et cela
+   suffirait à tout expliquer.
+
+Je ne demande pas d'aller plus vite pour l'instant. Je demande à savoir **quel
+chiffre est vrai**, parce que je dois en annoncer un à mon client et que je ne
+peux pas le retirer ensuite.
+
+## Ce à quoi il ne faut pas toucher
+
+Budget de réflexion, DPI, qualité JPEG, concurrence adaptative, et la séparation
+des deux témoins : tout cela est mesuré, validé, et en production. Le seul sujet
+ouvert est celui du chiffre ci-dessus
