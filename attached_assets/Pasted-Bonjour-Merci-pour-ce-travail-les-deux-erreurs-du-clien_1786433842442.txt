@@ -1,0 +1,105 @@
+Bonjour. Merci pour ce travail : les deux erreurs du client sont réelles et ton
+diagnostic est juste. **Garde deux de tes trois corrections. La troisième, il faut
+la retirer** — et je vais te donner les mesures qui l'imposent.
+
+## Ce que tu gardes
+
+1. **Jamais de zéro inventé** — « ne retourner 0,00 que si zéro est écrit ». C'est
+   ce qui corrigeait la page 27. Excellent.
+2. **Le `€` / `E` manuscrit comme séparateur décimal** — « 24E89 » = 24,89, sans
+   toucher à la transcription littérale de `montant_chiffres`. Excellent aussi :
+   j'ai eu exactement le même piège dans mon propre lecteur, où « 38€ 88c » valait
+   3888 et a failli produire une correction de 3 888 € sur un chèque de 38,88 €.
+
+## Ce que tu retires : « en cas de désaccord, les lettres font foi »
+
+Tu as raison sur le droit : la banque paie sur la somme en toutes lettres. Je le
+sais, c'est déjà une règle chez moi — mais elle sert à **signaler**, pas à
+**choisir**.
+
+La raison est mesurée. Sur un lot réel de 50 chèques passés par ton extracteur :
+
+- **16 %** des sommes en toutes lettres sont illisibles ou contiennent des mots
+  qu'aucun lecteur ne peut résoudre ;
+- **4 %** n'ont pas de centimes écrits en toutes lettres.
+
+Deux exemples, tirés de tes propres sorties :
+
+```
+« Cent un Euros 84 CT Euros »               -> 101,00     case : 101,84
+« quatre vingt dix septeuros et quatre… »   -> 175,00     case :  97,85
+```
+
+Sous la règle des lettres, le premier perd 84 centimes et le second se trompe de
+77 euros. Et le cas que tu appelles limite — lettres « Soixante deux Euros » sans
+centimes, case « 62,98 », résultat 62 — n'est pas limite : il se produit chaque
+fois que les centimes ne sont pas écrits en toutes lettres, soit une page sur
+vingt-cinq.
+
+J'ai un contre-exemple encore plus net dans mes archives : un chèque dont les
+lettres se lisent 20,88 et dont SUSI porte 20,88, alors que la case dit 29,88 —
+et c'est **la case qui a raison**. Les lettres avaient été mal lues vers
+exactement la même valeur que la saisie fautive. C'est l'image miroir du cas de
+ton client, et rien dans les deux témoins ne permet de les distinguer.
+
+## Pourquoi ce n'est pas ton rôle de trancher
+
+**Tu vois deux témoins. Mon contrôle en a quatre.** Il dispose en plus du total du
+bon de commande et de la ligne de saisie SUSI. Quand tu arbitres, tu jettes de
+l'information avant qu'elle serve — et sans recours, puisque `montant_verifie`
+écrase ce que tu as écarté.
+
+Ta place est de rapporter fidèlement ce que tu vois, et de dire quand les deux
+sources ne s'accordent pas. La décision appartient à la couche qui a tous les
+témoins.
+
+## Ce que je veux exactement
+
+| champ | contenu |
+|---|---|
+| `montant_chiffres` | transcription **littérale** de la case, telle qu'écrite (`24E89`) |
+| `somme_en_toutes_lettres` | transcription **littérale** des lettres |
+| `montant_verifie` | **la case en chiffres**, en nombre JSON simple. Les lettres seulement si la case est absente ou illisible |
+| `montant_concordance` | `true` si les deux disent la même chose, `false` sinon, `null` si l'une manque |
+| `montant_lettres_valeur` | **nouveau** : les lettres converties en nombre JSON simple, ou `null` si illisibles |
+
+Le nouveau champ est le point clé : il me donne ta lecture des lettres **sans
+qu'elle écrase la case**. J'aurai les deux, et j'arbitrerai avec mes quatre
+témoins. Rien n'est perdu, rien n'est imposé.
+
+## Ton test sur les deux chèques va changer — c'est normal
+
+Sois attentif ici, sinon tu vas croire à une régression.
+
+- **Page 27** (lue 0,00) : reste corrigée. C'était le zéro inventé et le `E`
+  séparateur, pas l'arbitrage. Tu dois toujours lire 24,89.
+- **Page 21** (lue 84,89) : `montant_verifie` **redeviendra 84,89**, parce que la
+  case est réellement mal lue — le 2 pris pour un 8 est une erreur de chiffre, que
+  l'arbitrage masquait sans la corriger.
+
+Ce n'est pas un retour en arrière. Mon contrôle attrape désormais ce cas : les
+lettres disent 24,89, SUSI dit 24,89, la case dit 84,89 → deux sources contre une
+lecture → **aucune correction proposée, page signalée à vérifier**. C'est déjà
+déployé de mon côté et testé.
+
+**Change donc ton critère d'acceptation pour la page 21.** Au lieu d'exiger
+`montant_verifie = 24,89`, exige :
+
+- `montant_chiffres` = la transcription littérale de la case,
+- `montant_lettres_valeur` = `24.89`,
+- `montant_concordance` = `false`.
+
+C'est cela, bien lire cette page : rapporter le désaccord, pas le résoudre.
+
+Si tu peux, cherche plutôt pourquoi le 2 est lu 8 — c'est la vraie faiblesse, et
+elle se corrige par la lecture, pas par une règle de préférence.
+
+## Le protocole ne change pas
+
+Après le changement, réextrais la référence et montre-moi que
+`somme_en_toutes_lettres` et `montant_chiffres` sont à zéro différence. Attends-toi
+en revanche à voir bouger `montant_verifie` sur les pages non concordantes — c'est
+le but.
+
+Et ne touche toujours ni au budget de réflexion, ni à la DPI, ni à la qualité
+JPEG, ni à la concurrence adaptative : tout cela est mesuré et bon.

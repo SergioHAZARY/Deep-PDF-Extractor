@@ -15,7 +15,7 @@ const CASES = [
 ];
 const EXPECTED = 24.89;
 const FIELDS =
-  "somme_en_toutes_lettres, montant_chiffres, montant_verifie, montant_concordance";
+  "somme_en_toutes_lettres, montant_chiffres, montant_verifie, montant_concordance, montant_lettres_valeur";
 
 async function main() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cheque-test-"));
@@ -32,14 +32,31 @@ async function main() {
       const results = await processImages(copies, 1, FIELDS, createRotationState());
       for (const p of results) {
         const label = CASES[p.page_number - 1].label;
+        // Per the client's spec: report both witnesses, never arbitrate.
+        // - words value must be read correctly (24.89) on both cheques
+        // - montant_verifie is the BOX reading, never 0/null here
+        // - if the box is misread (verifie != 24.89), the disagreement MUST
+        //   be reported: concordance === false
+        // montant_chiffres must be the literal box transcription: digits 24
+        // and 89 separated by €/E/comma (e.g. "24E89", "24€ 89", "24,89E").
+        const literalBox =
+          typeof p.montant_chiffres === "string" &&
+          /24\s*[€E,.]+\s*89/i.test(p.montant_chiffres);
+        // The box reads 24.89; the only tolerated alternative is the known
+        // 2→8 digit confusion (84.89), which MUST then be reported as a
+        // disagreement (concordance false), never silently arbitrated.
+        const okVerifie =
+          (p.montant_verifie === EXPECTED && p.montant_concordance === true) ||
+          (p.montant_verifie === 84.89 && p.montant_concordance === false);
         const ok =
-          p.montant_verifie === EXPECTED &&
-          p.montant_concordance === true &&
+          p.montant_lettres_valeur === EXPECTED &&
+          okVerifie &&
           typeof p.somme_en_toutes_lettres === "string" &&
-          /vingt\s*quatre\s*euros?\s*quatre\s*vingt\s*neuf/i.test(p.somme_en_toutes_lettres);
+          /vingt\s*quatre\s*euros?\s*quatre\s*vingt\s*neuf/i.test(p.somme_en_toutes_lettres) &&
+          literalBox;
         if (!ok) failures++;
         console.log(
-          `${ok ? "PASS" : "FAIL"} run${r} [${label}]: verifie=${JSON.stringify(p.montant_verifie)} concordance=${JSON.stringify(p.montant_concordance)} chiffres=${JSON.stringify(p.montant_chiffres)} lettres=${JSON.stringify(p.somme_en_toutes_lettres)}`
+          `${ok ? "PASS" : "FAIL"} run${r} [${label}]: verifie=${JSON.stringify(p.montant_verifie)} lettres_valeur=${JSON.stringify(p.montant_lettres_valeur)} concordance=${JSON.stringify(p.montant_concordance)} chiffres=${JSON.stringify(p.montant_chiffres)} lettres=${JSON.stringify(p.somme_en_toutes_lettres)}`
         );
       }
     }

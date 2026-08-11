@@ -498,12 +498,8 @@ Notes:
 - Read handwritten text carefully, including cursive French handwriting.
 - For "somme_en_toutes_lettres" (amount written in words on a cheque, e.g. "Trente neuf euro quatre vingt huit"), transcribe the handwritten words exactly as written.
 - For "montant_chiffres": the numeric amount written in the box on the right of a cheque, as a string exactly as written. Handwritten boxes often use "€" or "E" as the DECIMAL SEPARATOR (e.g. "24E89" or "24€89" means 24.89, NOT 2489). Transcribe literally, do not normalize.
-- For "montant_verifie": cross-check the amount in words against the numeric amount, and return the confirmed amount as a plain JSON number with a decimal point (e.g. 24.89), never a string. Rules:
-  * First convert the amount in words to a number (e.g. "vingt quatre euros quatre vingt neuf centimes" = 24.89), then read the box, remembering "€"/"E" can be the decimal separator and that handwritten digits are easily confused (2 vs 8, 1 vs 7, 4 vs 9).
-  * If they agree, return that amount.
-  * If they DISAGREE and the words are readable, the amount IN WORDS is legally authoritative on a French cheque — return the amount from the words, and double-check whether the box was simply misread.
-  * Use the box amount only when the words are unreadable or missing.
-  * NEVER return 0 unless zero is explicitly written. If neither is readable, return null.
+- For "montant_verifie": the amount from the NUMERIC BOX as a plain JSON number with a decimal point (e.g. 24.89), never a string. Remember "€"/"E" can be the decimal separator ("24E89" = 24.89, not 2489) and handwritten digits are easily confused (2 vs 8, 1 vs 7, 4 vs 9) — read the box carefully. Use the amount in words ONLY if the box is absent or unreadable. NEVER return 0 unless zero is explicitly written. If neither is readable, return null.
+- For "montant_lettres_valeur": the amount in words converted to a plain JSON number (e.g. "vingt quatre euros quatre vingt neuf centimes" = 24.89). Do NOT reconcile it with the box — report your reading of the words alone. null if the words are unreadable or missing.
 - For "montant_concordance": true if the amount in words matches the numeric amount, false if they differ, null if either is missing.
 - For "nom_client": ALWAYS take the client's full exact name from the order form ("Bon de Commande") — the printed name under the N° Client / Code Avantage header (e.g. "Monsieur Francois VITRY"). NEVER take it from a cheque: the name on a cheque may be incomplete or different. If the page is a cheque (no order form), set nom_client to null.`;
 

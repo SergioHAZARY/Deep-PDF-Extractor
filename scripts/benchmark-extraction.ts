@@ -12,12 +12,12 @@ import * as fs from "fs";
 const PDF = "attached_assets/05112025FR_FID_50CH5_compressed_1768291910080.pdf";
 const PAGES = Number(process.env.BENCH_PAGES || "30");
 const FIELDS =
-  "num_client, nom_client, check_number, somme_en_toutes_lettres, montant_chiffres, montant_verifie, montant_concordance";
+  "num_client, nom_client, check_number, somme_en_toutes_lettres, montant_chiffres, montant_verifie, montant_concordance, montant_lettres_valeur";
 const OUT_DIR = "/tmp/bench-results";
 
 // The user's full production field list (41 fields) and the reduced list (15)
 const FIELDS_FULL =
-  "num_client, code_avantage, nom_client, address, date, email, order_number, products, total_price, payment_method, shipping_address, page, type, bank_name, bank_services, branch_name, branch_code, branch_phone, account_number, beneficiary_name, beneficiary_address, check_number, amount, somme_en_toutes_lettres, montant_chiffres, montant_verifie, montant_concordance, company_name, company_address, valid_until, date_anniversaire, portable, contact_phone, contact_hours, suivi_commande_phone, website, montant_articles, frais_envoi, service_rapide_option, return_policy, gift_offer";
+  "num_client, code_avantage, nom_client, address, date, email, order_number, products, total_price, payment_method, shipping_address, page, type, bank_name, bank_services, branch_name, branch_code, branch_phone, account_number, beneficiary_name, beneficiary_address, check_number, amount, somme_en_toutes_lettres, montant_chiffres, montant_verifie, montant_concordance, montant_lettres_valeur, company_name, company_address, valid_until, date_anniversaire, portable, contact_phone, contact_hours, suivi_commande_phone, website, montant_articles, frais_envoi, service_rapide_option, return_policy, gift_offer";
 const FIELDS_REDUCED =
   "num_client, nom_client, address, order_number, products, total_price, type, bank_name, check_number, amount, somme_en_toutes_lettres, montant_chiffres, montant_verifie, montant_concordance";
 // products replaced by a lightweight page-type signal
